@@ -3043,6 +3043,39 @@ class QdrantOwner:
             logger.info("Projects updated: %d configured", len(projects))
             from ragtools.service.activity import log_activity
             log_activity("info", "config", f"Projects reloaded: {len(projects)} configured")
+            self._sync_registry(projects)
+
+    def _sync_registry(self, projects: list) -> None:
+        """Mirror a hot-reloaded project list into the registry (#19).
+
+        The router resolves collections from the registry, not from Settings.
+        Until this ran on reload, the registry was synced only at construction,
+        so a project added while the service ran was unknown to the router and
+        its first index failed with ``UnknownProject``; a moved path stayed
+        stale the same way. Same idempotent sync the boot path uses: it adds
+        new projects and updates path/mode in place, preserving UUID and
+        collection, and it honours the registry hold rather than minting.
+
+        Never fatal: the config is already written and the in-memory list
+        swapped, so failing here must not turn a successful save into an error.
+        A project that could not be registered is logged and stays unknown,
+        which is the refusal the router already gives.
+        """
+        if self._registry is None:
+            return
+        from ragtools.registry import sync_projects_from_config
+        from ragtools.service.activity import log_activity
+        try:
+            result = sync_projects_from_config(projects, self._registry)
+        except Exception as e:  # noqa: BLE001 — see docstring
+            logger.error("Registry sync after project reload failed: %s", e)
+            log_activity("error", "config",
+                         f"Project registry not updated: {e}")
+            return
+        if result.get("blocked"):
+            log_activity("warning", "config",
+                         "Not registered (registry held): "
+                         + ", ".join(result["blocked"]))
 
     def reindex_project(self, project_id: str) -> dict:
         """Drop a project's chunks + state rows and re-index from scratch.
