@@ -155,7 +155,7 @@ Full decisions in `docs/decisions.md`. Key constraints:
 - **Config resolution** — `RAG_CONFIG_PATH` env > `%LOCALAPPDATA%\RAGTools\config.toml` > `./ragtools.toml`. Env vars always override config file. TOML format.
 - **Data directory** — dev: `./data/` (current). Installed: `%LOCALAPPDATA%\RAGTools\`. Detected automatically.
 - **Service port** — `127.0.0.1:21420`, localhost-only, no auth.
-- **Logging** — service mode: `RotatingFileHandler` at `{data_dir}/data/logs/service.log` (alongside Qdrant under `data/`; packaged: `%LOCALAPPDATA%\RAGTools\data\logs\service.log`), 10MB, 3 backups.
+- **Logging** — service mode: `SafeRotatingFileHandler` (`service/logfiles.py`) at `{data_dir}/data/logs/service.log` (alongside Qdrant under `data/`; packaged: `%LOCALAPPDATA%\RAGTools\data\logs\service.log`), 10MB, 3 backups. **One writer only**: the supervisor's and the service child's raw stdout/stderr go to `service.stdout.log`, rotated at start. The engine's `qdrant.log` rotates only at engine start (5 backups) and drops actix's per-request access log via its `log_level` filter.
 - **Startup** — Task Scheduler (Phase 5), not Startup Folder or Windows Service.
 
 ## Data Pipeline
@@ -229,6 +229,12 @@ python scripts/eval_retrieval.py --questions tests/fixtures/eval_questions.json 
 - Do NOT spawn a child process without explicit `stdout=`/`stderr=`. Inheritance
   under a GUI-subsystem parent hands it a pipe with no reader, and every write it
   makes fails silently — that is why the v3.2.0 engine death left no evidence.
+- Do NOT hand a child process a log file another process rotates. Windows cannot
+  rename a file another handle holds, so `service.log` given to the supervisor
+  and the child as stdout never rotated; every failed rollover printed a
+  traceback into the same file, and one install reached a 304 MB `service.log.1`
+  with 131,524 of them. Child output goes to `service.stdout.log`
+  (`service/logfiles.open_child_output`).
 - Do NOT start a subprocess in `lifespan` outside a `try`/`finally`. The engine
   teardown lived after `yield`, so a startup that raised — the encoder's DNS
   failure, two seconds after the engine came up — skipped it and orphaned the

@@ -148,10 +148,10 @@ def start_service(settings: Settings, supervise: bool = True) -> int:
         else _build_service_run_cmd(settings)
     )
 
-    # Log file
-    log_dir = Path(settings.data_dir) / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_file = log_dir / "service.log"
+    # The detached process's raw stdout/stderr. NOT service.log: that file has
+    # exactly one writer, the service's own handler, or Windows cannot rotate
+    # it (#20). See ragtools.service.logfiles.
+    from ragtools.service.logfiles import open_child_output
 
     # Detached, console-less child. The flags differ per platform and belong
     # to the adapter; this call site only says "outlive me, show no window".
@@ -165,7 +165,7 @@ def start_service(settings: Settings, supervise: bool = True) -> int:
     else:
         kwargs["start_new_session"] = True
 
-    with open(log_file, "a") as lf:
+    with open_child_output(settings.data_dir) as lf:
         proc = subprocess.Popen(
             cmd,
             stdout=lf,
