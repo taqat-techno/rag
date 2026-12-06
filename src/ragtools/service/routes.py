@@ -530,7 +530,9 @@ def search(
             "precedence over ``project`` when both are given."
         ),
     ),
-    top_k: int = Query(10, description="Max results"),
+    # Bounded, but well above the largest real caller: the OpenClaw HTTP
+    # clients over-fetch up to 120 and must keep working.
+    top_k: int = Query(10, ge=1, le=500, description="Max results"),
     compact: bool = Query(False, description="Token-efficient output for MCP"),
     snippet_chars: Optional[int] = Query(
         None, ge=50, le=20000,
@@ -603,7 +605,7 @@ def dev_search_endpoint(
     projects: Optional[list[str]] = Query(
         None, description="Project IDs (union) — repeated and/or comma-separated"
     ),
-    top_k: int = Query(10, description="Max combined results"),
+    top_k: int = Query(10, ge=1, le=500, description="Max combined results"),
     request: Request = None,
 ):
     """Codebase-first layered retrieval (Project Context Mode).

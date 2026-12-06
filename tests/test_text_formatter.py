@@ -176,6 +176,29 @@ def test_the_route_rejects_an_out_of_range_snippet(svc):
     assert r.status_code == 422
 
 
+def test_dedup_is_linear_on_a_large_result_set():
+    import time
+
+    many = [_r("rag/big.md", headings=("Doc", f"Section {i}"), start=i * 10, end=i * 10 + 9,
+               score=0.5 + (i % 100) / 1000) for i in range(20_000)]
+    t0 = time.perf_counter()
+    kept = F._deduplicate(many)
+    elapsed = time.perf_counter() - t0
+    assert len(kept) == 20_000          # every section is distinct: nothing collapses
+    assert elapsed < 2.0, f"dedup took {elapsed:.1f}s on 20k results"
+
+
+def test_the_bots_largest_top_k_is_still_accepted(svc):
+    # Roy, Milo and the kit's single/split servers over-fetch with top_k up to 120.
+    r = svc.get("/api/search", params={"query": "x", "project": "project_a", "top_k": 120})
+    assert r.status_code == 200
+
+
+def test_an_absurd_top_k_is_refused(svc):
+    r = svc.get("/api/search", params={"query": "x", "project": "project_a", "top_k": 10_000})
+    assert r.status_code == 422
+
+
 def test_the_mcp_tool_forwards_snippet_chars(monkeypatch):
     from unittest.mock import MagicMock
 

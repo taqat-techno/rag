@@ -367,17 +367,18 @@ def _deduplicate(results: list[SearchResult]) -> list[SearchResult]:
     of a long section, into a single result (#22).
     """
     kept: list[SearchResult] = []
+    # (normalised path, heading chain) -> {(file_path, span), ...} already kept.
+    # Linear in the number of results: each lookup is a dict probe plus a scan
+    # of what was kept for THAT section, never of everything kept.
+    seen: dict[tuple, list[tuple[str, tuple[int, int]]]] = {}
     for r in sorted(results, key=lambda r: r.score, reverse=True):
-        norm = _VERSION_SUFFIX_RE.sub("", r.file_path)
-        chain = tuple(r.headings or ())
+        key = (_VERSION_SUFFIX_RE.sub("", r.file_path), tuple(r.headings or ()))
         span = (r.line_start, r.line_end)
-        duplicate = any(
-            _VERSION_SUFFIX_RE.sub("", k.file_path) == norm
-            and tuple(k.headings or ()) == chain
-            and (k.file_path != r.file_path or (k.line_start, k.line_end) == span)
-            for k in kept)
-        if not duplicate:
-            kept.append(r)
+        prior = seen.setdefault(key, [])
+        if any(fp != r.file_path or s == span for fp, s in prior):
+            continue
+        prior.append((r.file_path, span))
+        kept.append(r)
     return kept
 
 
