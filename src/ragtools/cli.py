@@ -773,6 +773,61 @@ def version():
     console.print(f"ragtools v{__version__}")
 
 
+def _service_usage(days: int):
+    """``/api/usage`` from the running service, or None when it is not up."""
+    try:
+        import httpx
+
+        settings = _get_settings()
+        if not _probe_service(settings):
+            return None
+        r = httpx.get(f"{_service_url(settings)}/api/usage", params={"days": days},
+                      timeout=15.0)
+        return r.json() if r.status_code == 200 else None
+    except Exception:  # noqa: BLE001 — fall back to reading the store
+        return None
+
+
+@app.command()
+def usage(days: int = typer.Option(7, "--days", "-d", help="How many days back")):
+    """Who searched the knowledge base, how often, and with what result (#21)."""
+    summary = _service_usage(days)
+    source = "service"
+    if summary is None:
+        # Service down: read runtime.db directly (WAL allows a concurrent reader).
+        from pathlib import Path as _P
+
+        from ragtools.runtime_store import RuntimeStore
+
+        db = _P(_get_settings().data_dir) / "runtime.db"
+        if not db.exists():
+            console.print("No search telemetry yet (runtime.db does not exist).")
+            raise typer.Exit(0)
+        with RuntimeStore(str(db)) as store:
+            summary = store.usage_summary(days=days)
+        source = str(db)
+
+    console.print(f"[bold]Searches, last {days} day(s):[/bold] {summary['total']}"
+                  f"  [dim](from {source})[/dim]")
+    lat = summary.get("latency_ms") or {}
+    if summary["total"]:
+        console.print(f"latency p50 {lat.get('p50')} ms · p90 {lat.get('p90')} ms · "
+                      f"max {lat.get('max')} ms")
+    from rich.table import Table
+
+    t = Table("client", "searches", "empty", "refused", "errors", "p50 ms")
+    for c in summary.get("by_client", []):
+        t.add_row(c["client"], str(c["count"]), str(c["empty"]), str(c["refused"]),
+                  str(c["errors"]), str(c["p50_ms"]))
+    if summary.get("by_client"):
+        console.print(t)
+    for key, label in (("by_tool", "tool"), ("by_project", "project"),
+                       ("by_outcome", "outcome")):
+        items = summary.get(key) or []
+        if items:
+            console.print(f"{label}: " + ", ".join(f"{i[label]}={i['count']}" for i in items))
+
+
 #: Modules the service imports on its way to "ready". A frozen build that cannot
 #: import one of them dies before it answers anything — which is how every
 #: packaged upgrade leg failed on 2026-12-06 (transformers' `kernels` dependency
