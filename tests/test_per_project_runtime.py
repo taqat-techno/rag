@@ -312,3 +312,92 @@ def test_status_reports_the_storage_engine(owner_per_project):
     assert storage["backend"] == "embedded"
     assert storage["hnsw"] is False
     assert storage["concurrent_readers"] is False
+
+
+# --- projects changed while the service runs (#19) ------------------------
+#
+# The registry used to be mirrored from the TOML projects only when the owner
+# was constructed. A project added through the API, the panel or the MCP tool
+# was therefore unknown to the router until the next restart, and its first
+# index failed with ``UnknownProject``. Observed on five projects in the field.
+
+
+def _add_gamma(o) -> ProjectConfig:
+    gamma = Path(o._settings.content_root) / "gamma"
+    gamma.mkdir()
+    (gamma / "glossary.md").write_text(
+        "# Glossary\n\nA quokka is a small marsupial found on Rottnest Island.\n",
+        encoding="utf-8")
+    cfg = ProjectConfig(id="gamma", path=str(gamma), mode="docs")
+    o.update_projects(list(o._settings.projects) + [cfg])
+    return cfg
+
+
+def test_a_project_added_after_boot_indexes_without_a_restart(owner_per_project):
+    o = owner_per_project
+    _add_gamma(o)
+
+    stats = o.run_full_index(project_id="gamma")
+
+    assert not stats.get("busy"), stats
+    hits = o.search("marsupial on Rottnest Island", project_id="gamma", top_k=5)
+    assert hits and all(h.project_id == "gamma" for h in hits)
+
+
+def test_a_project_added_after_boot_gets_its_own_collection(owner_per_project):
+    o = owner_per_project
+    _add_gamma(o)
+
+    gamma = o.router.write_collection("gamma")
+    assert gamma not in {o.router.write_collection("alpha"),
+                         o.router.write_collection("beta")}
+
+
+def test_a_moved_project_path_reaches_the_registry_without_a_restart(owner_per_project):
+    o = owner_per_project
+    before = o.registry.get("beta")
+    moved = Path(o._settings.content_root) / "beta-moved"
+    Path(before.path).rename(moved)
+
+    projects = [ProjectConfig(id=p.id, path=str(moved) if p.id == "beta" else p.path,
+                              mode=p.mode) for p in o._settings.projects]
+    o.update_projects(projects)
+
+    after = o.registry.get("beta")
+    assert after.path == str(moved)
+    # Identity survives the move: same uuid, same collection.
+    assert after.uuid == before.uuid
+    assert after.collection_name == before.collection_name
+
+
+def test_project_created_through_the_api_indexes_without_a_restart(
+        owner_per_project, monkeypatch):
+    """The path the field failures took: POST /api/projects, then its auto-index."""
+    from ragtools.service import app as app_module, pages as pages_mod, routes as routes_mod
+    from ragtools.service.routes import ProjectCreateRequest
+
+    o = owner_per_project
+    monkeypatch.setattr(app_module, "_owner", o)
+    monkeypatch.setattr(app_module, "_settings", o._settings)
+    monkeypatch.setattr(pages_mod, "_save_projects_to_toml", lambda *a, **k: None)
+    monkeypatch.setattr(routes_mod, "_restart_watcher_if_running", lambda *a, **k: None)
+    scheduled = []
+    monkeypatch.setattr(routes_mod, "_schedule_auto_index", scheduled.append)
+
+    gamma = Path(o._settings.content_root) / "gamma"
+    gamma.mkdir()
+    (gamma / "glossary.md").write_text(
+        "# Glossary\n\nA quokka is a small marsupial found on Rottnest Island.\n",
+        encoding="utf-8")
+    routes_mod.project_create(ProjectCreateRequest(id="gamma", path=str(gamma)))
+
+    assert scheduled == ["gamma"]
+    o.run_full_index(project_id="gamma")  # what the scheduled job runs
+    hits = o.search("marsupial on Rottnest Island", project_id="gamma", top_k=5)
+    assert hits and all(h.project_id == "gamma" for h in hits)
+
+
+def test_hot_reload_is_a_no_op_for_the_shared_layout(owner_shared):
+    o = owner_shared
+    o.update_projects(list(o._settings.projects))
+    assert o.registry is None
