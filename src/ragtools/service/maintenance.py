@@ -256,7 +256,8 @@ def build_default_tasks(owner, *, runtime=None) -> list[Task]:
         settings = getattr(owner, "settings", None)
         days = int(getattr(settings, "usage_retention_days", 90) or 90)
         keep = int(getattr(settings, "events_keep", 20000) or 20000)
-        searches = runtime.prune_searches(older_than_days=days)
+        cap = int(getattr(settings, "searches_keep", 200000) or 200000)
+        searches = runtime.prune_searches(older_than_days=days, keep=cap)
         events = runtime.prune_events(keep=keep)
         runtime.checkpoint()
         if searches or events:

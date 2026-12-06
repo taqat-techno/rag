@@ -813,19 +813,24 @@ def usage(days: int = typer.Option(7, "--days", "-d", help="How many days back")
     if summary["total"]:
         console.print(f"latency p50 {lat.get('p50')} ms · p90 {lat.get('p90')} ms · "
                       f"max {lat.get('max')} ms")
+    from rich.markup import escape
     from rich.table import Table
+    from rich.text import Text
 
+    # Client and project names come from request headers and arguments any
+    # local caller can set: render them as plain text, never as markup.
     t = Table("client", "searches", "empty", "refused", "errors", "p50 ms")
     for c in summary.get("by_client", []):
-        t.add_row(c["client"], str(c["count"]), str(c["empty"]), str(c["refused"]),
-                  str(c["errors"]), str(c["p50_ms"]))
+        t.add_row(Text(str(c["client"])), str(c["count"]), str(c["empty"]),
+                  str(c["refused"]), str(c["errors"]), str(c["p50_ms"]))
     if summary.get("by_client"):
         console.print(t)
     for key, label in (("by_tool", "tool"), ("by_project", "project"),
                        ("by_outcome", "outcome")):
         items = summary.get(key) or []
         if items:
-            console.print(f"{label}: " + ", ".join(f"{i[label]}={i['count']}" for i in items))
+            console.print(f"{label}: " + ", ".join(
+                f"{escape(str(i[label]))}={i['count']}" for i in items))
 
 
 #: Modules the service imports on its way to "ready". A frozen build that cannot

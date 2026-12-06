@@ -268,3 +268,50 @@ def test_cli_usage_reads_the_store_when_the_service_is_down(tmp_path, monkeypatc
 
     assert result.exit_code == 0, result.output
     assert "mcp:z" in result.output and "1" in result.output
+
+
+# --- security-review follow-ups ---------------------------------------------------
+
+
+def test_caller_supplied_strings_are_capped(store):
+    from ragtools.runtime_store import MAX_FIELD, MAX_PROJECTS, MAX_QUERY
+
+    store.record_search(tool="search", client="x" * 10_000, user_agent="u" * 10_000,
+                        projects=["p" * 500] * 100, result_count=1, top_score=0.5,
+                        latency_ms=1, outcome="ok", query="q" * 50_000)
+    row = store.conn.execute(
+        "SELECT client, user_agent, projects_json, query FROM searches").fetchone()
+    import json as _json
+    assert len(row[0]) == MAX_FIELD and len(row[1]) == 200
+    projects = _json.loads(row[2])
+    assert len(projects) == MAX_PROJECTS and all(len(p) == MAX_FIELD for p in projects)
+    assert len(row[3]) == MAX_QUERY
+
+
+def test_prune_bounds_the_row_count_inside_the_window(store):
+    for _ in range(30):
+        store.record_search(tool="search", client="c", user_agent="", projects=["a"],
+                            result_count=1, top_score=0.5, latency_ms=1, outcome="ok")
+    removed = store.prune_searches(older_than_days=90, keep=10)
+    assert removed == 20
+    assert store.conn.execute("SELECT COUNT(*) FROM searches").fetchone()[0] == 10
+
+
+def test_cli_prints_hostile_client_names_as_text_not_markup(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+    from ragtools import cli
+
+    data = tmp_path / "data"
+    s = RuntimeStore(str(data / "runtime.db"))
+    s.record_search(tool="search", client="[bold red]pwned[/bold red]", user_agent="",
+                    projects=["[link=http://x]p[/link]"], result_count=1, top_score=0.5,
+                    latency_ms=1, outcome="ok")
+    s.close()
+    monkeypatch.setattr(cli, "_service_usage", lambda days: None)
+    monkeypatch.setenv("RAG_DATA_DIR", str(data))
+
+    result = CliRunner().invoke(cli.app, ["usage"])
+
+    assert result.exit_code == 0, result.output
+    assert "[bold red]pwned[/bold red]" in result.output
+    assert "[link=http://x]p[/link]" in result.output

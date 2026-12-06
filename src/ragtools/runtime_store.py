@@ -40,6 +40,12 @@ logger = logging.getLogger("ragtools.runtime_store")
 
 SCHEMA_VERSION = 1
 
+#: Caps on caller-supplied telemetry strings (#21): client/profile/session ids
+#: and project ids, the number of projects per row, and query text.
+MAX_FIELD = 100
+MAX_PROJECTS = 20
+MAX_QUERY = 1000
+
 #: Job kinds the service knows how to run.
 KIND_INDEX = "index"
 KIND_REINDEX = "reindex"
@@ -579,7 +585,13 @@ class RuntimeStore:
                       projects: Optional[list], result_count: Optional[int],
                       top_score: Optional[float], latency_ms: int, outcome: str,
                       query: Optional[str] = None) -> None:
-        """One row per answered search. A no-op once the store is closed."""
+        """One row per answered search. A no-op once the store is closed.
+
+        Every caller-supplied string is capped: the client comes from request
+        headers any local process can set, and an uncapped value is both a
+        storage-exhaustion lever and something `rag usage` prints.
+        """
+        projects = [str(p)[:MAX_FIELD] for p in list(projects or [])[:MAX_PROJECTS]]
         with self._lock:
             if self._closed:
                 return
@@ -587,9 +599,10 @@ class RuntimeStore:
                 "INSERT INTO searches (ts, tool, client, user_agent, projects_json, "
                 "result_count, top_score, latency_ms, outcome, query) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (_now(), tool, client, (user_agent or "")[:200],
-                 json.dumps(list(projects or [])), result_count, top_score,
-                 int(latency_ms), outcome, query),
+                (_now(), str(tool)[:40], str(client or "unknown")[:MAX_FIELD],
+                 (user_agent or "")[:200], json.dumps(projects), result_count,
+                 top_score, int(latency_ms), str(outcome)[:20],
+                 None if query is None else str(query)[:MAX_QUERY]),
             )
             self.conn.commit()
 
@@ -641,15 +654,24 @@ class RuntimeStore:
                            "max": max(latencies) if latencies else None},
         }
 
-    def prune_searches(self, *, older_than_days: int) -> int:
-        """Drop searches older than ``older_than_days``. Returns rows removed."""
+    def prune_searches(self, *, older_than_days: int, keep: Optional[int] = None) -> int:
+        """Drop searches older than ``older_than_days`` and, if ``keep`` is
+        given, all but the newest ``keep`` rows. Age alone does not bound the
+        table: a flood of calls inside the window would. Returns rows removed."""
         with self._lock:
             if self._closed:
                 return 0
-            cur = self.conn.execute("DELETE FROM searches WHERE ts < ?",
-                                    (_days_ago(older_than_days),))
+            removed = self.conn.execute("DELETE FROM searches WHERE ts < ?",
+                                        (_days_ago(older_than_days),)).rowcount
+            if keep is not None:
+                row = self.conn.execute(
+                    "SELECT id FROM searches ORDER BY id DESC LIMIT 1 OFFSET ?",
+                    (int(keep),)).fetchone()
+                if row:
+                    removed += self.conn.execute(
+                        "DELETE FROM searches WHERE id <= ?", (row["id"],)).rowcount
             self.conn.commit()
-            return cur.rowcount
+            return removed
 
     def checkpoint(self) -> None:
         """Fold the WAL back into the database and truncate it.
