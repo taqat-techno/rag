@@ -174,3 +174,18 @@ def test_scope_route_answers_from_the_live_project_list(monkeypatch, ws):
                       "reason": "inside", "candidates": []}
     assert above["project"] is None and above["reason"] == "ambiguous"
     assert above["candidates"] == ["alpha", "beta"]
+
+
+def test_scope_route_never_names_a_project_a_restricted_profile_cannot_read(monkeypatch, ws):
+    from ragtools.service import app as app_module, destructive, routes
+    monkeypatch.setattr(app_module, "_settings", Settings(projects=[
+        ProjectConfig(id="alpha", path=str(ws / "alpha")),
+        ProjectConfig(id="beta", path=str(ws / "beta"))]))
+    monkeypatch.setattr(destructive, "request_profile",
+                        lambda request: SimpleNamespace(allowed_projects={"alpha"}))
+
+    above = routes.scope_for_directory(cwd=str(ws), request=object())
+    inside_beta = routes.scope_for_directory(cwd=str(ws / "beta"), request=object())
+
+    assert above["candidates"] == ["alpha"]
+    assert inside_beta["project"] is None and inside_beta["candidates"] == []

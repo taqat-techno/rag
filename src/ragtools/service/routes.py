@@ -439,6 +439,7 @@ def identity():
 @router.get("/api/scope")
 def scope_for_directory(
     cwd: str = Query(..., description="An absolute folder path, e.g. an agent's working directory"),
+    request: Request = None,
 ):
     """Which configured project a folder belongs to (#18). Read-only.
 
@@ -448,10 +449,19 @@ def scope_for_directory(
     back ``ambiguous`` with those projects as ``candidates``. Nothing here
     searches, and nothing here widens: choosing among candidates is the
     caller's decision.
+
+    A caller that names a restricted client profile (``X-Client-Profile``) is
+    answered from that profile's projects only, so neither ``project`` nor
+    ``candidates`` can name a project it may not read. No header is the owner.
     """
     from ragtools.retrieval.scope import resolve_from_cwd
+    from ragtools.service.destructive import request_profile
 
-    r = resolve_from_cwd(cwd, get_settings().projects)
+    projects = list(get_settings().projects)
+    allowed = getattr(request_profile(request), "allowed_projects", None)
+    if allowed is not None:
+        projects = [p for p in projects if p.id in allowed]
+    r = resolve_from_cwd(cwd, projects)
     return {"cwd": cwd, "project": r.project_id, "reason": r.reason,
             "candidates": list(r.candidates)}
 

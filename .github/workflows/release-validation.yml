@@ -525,8 +525,26 @@ jobs:
         run: |
           $dest = "upgrade-evidence"
           New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          # Installer/launcher logs live in RAGTools\logs; the SERVICE's own
+          # logs (service.log, service.stdout.log, qdrant.log, crash markers)
+          # live in RAGTools\data\logs. Only the first was collected through
+          # 3.5.2, so a service that never answered after an upgrade left no
+          # account of why.
           Copy-Item "$env:LOCALAPPDATA\RAGTools\logs\*" $dest -Recurse -Force -ErrorAction SilentlyContinue
+          $svc = Join-Path $dest "service-logs"
+          New-Item -ItemType Directory -Force -Path $svc | Out-Null
+          Copy-Item "$env:LOCALAPPDATA\RAGTools\data\logs\*" $svc -Recurse -Force -ErrorAction SilentlyContinue
+          Copy-Item "$env:LOCALAPPDATA\RAGTools\config.toml" $dest -Force -ErrorAction SilentlyContinue
           Copy-Item "upgrade-work\inno-*.log" $dest -Force -ErrorAction SilentlyContinue
+          # The tail in the job log too, so a failure is readable without
+          # downloading the artifact.
+          foreach ($f in "service.log", "service.stdout.log", "qdrant.log") {
+            $p = Join-Path $svc $f
+            if (Test-Path $p) {
+              Write-Host "===== tail of $f ====="
+              Get-Content $p -Tail 80
+            }
+          }
           if (Test-Path $dest) {
             Get-ChildItem $dest -Recurse -File |
               Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize
