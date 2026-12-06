@@ -248,6 +248,14 @@ _FULL_SUITE = Suite(
                 "be refused even there"),
         ),
         ApprovedSkip(
+            nodeid="tests/test_scope_from_cwd.py::test_case_and_separator_differences_do_not_matter",
+            reasons=("case-insensitive paths are a Windows property",),
+            justification=(
+                "the test asserts that C:\\WS\\ALPHA and c:/ws/alpha are one "
+                "folder; on Linux and macOS (case-sensitive by default) they "
+                "are two, and resolving them as one would be the bug"),
+        ),
+        ApprovedSkip(
             nodeid="tests/test_scanner_resilience.py::test_a_broken_junction_does_not_stop_the_scan",
             reasons=("junctions are Windows-only",),
             justification="NTFS junctions do not exist off Windows",
