@@ -773,6 +773,42 @@ def version():
     console.print(f"ragtools v{__version__}")
 
 
+#: Modules the service imports on its way to "ready". A frozen build that cannot
+#: import one of them dies before it answers anything — which is how every
+#: packaged upgrade leg failed on 2026-12-06 (transformers' `kernels` dependency
+#: shipped without its data file). Importing them is cheap and touches no data.
+SMOKE_IMPORTS = (
+    "sentence_transformers",
+    "transformers.modeling_utils",
+    "qdrant_client",
+    "uvicorn",
+    "ragtools.embedding.encoder",
+    "ragtools.service.app",
+    "ragtools.integration.mcp_server",
+)
+
+
+@app.command(name="smoke-imports", hidden=True)
+def smoke_imports():
+    """Import what the service needs to start; exit 1 on the first failure.
+
+    For the build: run against the FROZEN bundle, it catches a dependency that
+    PyInstaller packaged without its data — in seconds, not in a 50-minute
+    installer leg. Opens no data directory, loads no model, makes no request.
+    """
+    import importlib
+    import traceback
+
+    for name in SMOKE_IMPORTS:
+        try:
+            importlib.import_module(name)
+        except BaseException:  # noqa: BLE001 — report it, whatever it is
+            console.print(f"[red]FAILED[/red] import {name}")
+            console.print(traceback.format_exc())
+            raise typer.Exit(1)
+    console.print(f"imports ok ({len(SMOKE_IMPORTS)} modules)")
+
+
 @app.command()
 def selfcheck(
     expect_version: str = typer.Option(
