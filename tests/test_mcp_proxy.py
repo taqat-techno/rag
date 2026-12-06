@@ -164,19 +164,27 @@ class TestModeDetection:
         mcp_server._searcher = None
         mcp_server._init_error = None
 
+    # Since #17 `_initialize()` decides nothing; the first tool call does,
+    # through `_resolve_mode()`. These pin what that decision is.
+
     @patch("httpx.get")
     def test_proxy_mode_when_service_available(self, mock_get):
         mock_get.return_value = MagicMock(status_code=200)
         mcp_server._initialize()
+        assert mcp_server._mode == "pending"
+        mcp_server._resolve_mode()
         assert mcp_server._mode == "proxy"
         assert mcp_server._http_client is not None
         assert mcp_server._encoder is None  # Not loaded in proxy mode
 
     @patch("httpx.get", side_effect=Exception("Connection refused"))
-    def test_direct_mode_when_service_unavailable(self, mock_get):
-        # This will try to load encoder + Qdrant — may fail in test env
-        # but should at least set mode to "direct"
+    def test_direct_mode_when_service_unavailable(self, mock_get, monkeypatch):
+        # Direct mode exists only for the embedded store; pin it so the test
+        # does not depend on the machine's config. Loading encoder + Qdrant may
+        # fail in a test env, but the mode must still be "direct".
+        monkeypatch.setenv("RAG_STORAGE_BACKEND", "embedded")
         mcp_server._initialize()
+        mcp_server._resolve_mode()
         assert mcp_server._mode == "direct"
         assert mcp_server._http_client is None
 
