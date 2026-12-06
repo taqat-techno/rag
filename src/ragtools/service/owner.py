@@ -1291,6 +1291,7 @@ class QdrantOwner:
         top_k: int | None = None,
         compact: bool = False,
         allow_unscoped: bool = False,
+        snippet_chars: int | None = None,
     ) -> dict:
         """Search and return both raw results and formatted context."""
         results = self.search(
@@ -1302,7 +1303,9 @@ class QdrantOwner:
         )
         if compact:
             from ragtools.retrieval.formatter import format_context_compact
-            formatted = format_context_compact(results, query)
+            formatted = (format_context_compact(results, query)
+                         if snippet_chars is None else
+                         format_context_compact(results, query, snippet_chars=snippet_chars))
         else:
             formatted = format_context(results, query)
         return {

@@ -6,10 +6,27 @@ from ragtools.models import SearchResult
 
 _VERSION_SUFFIX_RE = re.compile(r"_v\d+")
 
+#: Default and bounds for compact snippet length (#22).
+SNIPPET_CHARS = 600
+SNIPPET_MIN, SNIPPET_MAX = 50, 20000
+
+
+def _src(project_id: str | None, file_path: str) -> str:
+    """``project/file`` with the project named ONCE (#22).
+
+    The scanner already stores ``file_path`` as ``<project_id>/<rel>``, and the
+    formatter prefixed the project again, printing ``rag/rag/docs/x.md``. Prefix
+    only when the path does not already start with it.
+    """
+    fp = file_path or ""
+    if not project_id or fp == project_id or fp.startswith(f"{project_id}/"):
+        return fp
+    return f"{project_id}/{fp}"
+
 
 def _loc(r: SearchResult) -> str:
     """Source path with a 1-based line span suffix (when known) for jump-to-source."""
-    src = f"{r.project_id}/{r.file_path}" if r.project_id else r.file_path
+    src = _src(r.project_id, r.file_path)
     start = getattr(r, "line_start", 0) or 0
     end = getattr(r, "line_end", 0) or 0
     if start:
@@ -83,18 +100,23 @@ def format_context(results: list[SearchResult], query: str) -> str:
     return "\n".join(lines)
 
 
-def format_context_compact(results: list[SearchResult], query: str) -> str:
+def format_context_compact(results: list[SearchResult], query: str, *,
+                           snippet_chars: int = SNIPPET_CHARS) -> str:
     """Token-efficient format for MCP tool output.
 
     Differences from format_context():
     - Deduplicates versioned document results (v1/v2 of same section)
-    - Truncates each chunk to ~150 tokens (600 chars)
+    - Truncates each chunk to ``snippet_chars`` (default 600, ~150 tokens)
+    - Labels each result HIGH / MODERATE / LOW
     - One-line header per result
     - No verbose confidence wrapper (scores speak for themselves)
     - Confidence warning only if top score < 0.3
 
     Used by: MCP search_knowledge_base tool.
     """
+    if not SNIPPET_MIN <= int(snippet_chars) <= SNIPPET_MAX:
+        raise ValueError(f"snippet_chars must be {SNIPPET_MIN}-{SNIPPET_MAX}, "
+                         f"got {snippet_chars}")
     if not results:
         return f"No relevant content found for: '{query}'."
 
@@ -113,8 +135,9 @@ def format_context_compact(results: list[SearchResult], query: str) -> str:
     for i, r in enumerate(results, 1):
         # Compact header: [N] project/file.md:Lstart-end > Heading (score):
         heading = r.headings[-1] if r.headings else ""
-        lines.append(f"[{i}] {_loc(r)}{_class_tag(r)}{_scope_tag(r)} > {heading} ({r.score:.2f}):")
-        lines.append(_truncate(r.text))
+        lines.append(f"[{i}] {_loc(r)}{_class_tag(r)}{_scope_tag(r)} > {heading} "
+                     f"({r.score:.2f} {r.confidence}):")
+        lines.append(_truncate(r.text, int(snippet_chars)))
         lines.append("")
 
     return "\n".join(lines).rstrip()
@@ -133,7 +156,7 @@ def format_definitions(symbol: str, defs: list) -> str:
         "discovery, not authority; verify exact definitions with an LSP:"
     ]
     for d in defs:
-        loc = f"{d.get('project_id', '')}/{d['file_path']}" if d.get("project_id") else d["file_path"]
+        loc = _src(d.get("project_id"), d["file_path"])
         if d.get("line_start"):
             loc += f":L{d['line_start']}"
         if d.get("function_name"):
@@ -157,7 +180,7 @@ def format_secret_audit(result: dict) -> str:
         f"out of {scanned} chunks scanned. Rotate the credential and scrub the source:"
     ]
     for f in findings:
-        loc = f"{f.get('project_id', '')}/{f.get('file_path', '')}"
+        loc = _src(f.get("project_id"), f.get("file_path", ""))
         if f.get("line_start"):
             loc += f":L{f['line_start']}"
         rules = ", ".join(f.get("rules") or []) or "redacted"
@@ -177,7 +200,7 @@ def format_context_brief(results: list[SearchResult], query: str) -> str:
     lines = []
     for i, r in enumerate(results, 1):
         heading_str = " > ".join(r.headings) if r.headings else "N/A"
-        lines.append(f"[{i}] ({r.score:.3f}) {r.project_id}/{r.file_path}"
+        lines.append(f"[{i}] ({r.score:.3f}) {_src(r.project_id, r.file_path)}"
                      f"{_scope_tag(r)} | {heading_str}")
         lines.append(f"    {r.text[:200]}{'...' if len(r.text) > 200 else ''}")
         lines.append("")
@@ -240,7 +263,7 @@ def format_dev_context(results: list[SearchResult], query: str, triggers: list[s
     seen_files: set[str] = set()
     per_file_summary: dict[str, SearchResult] = {}
     for r in results:
-        key = f"{r.project_id}/{r.file_path}" if r.project_id else r.file_path
+        key = _src(r.project_id, r.file_path)
         if key not in seen_files:
             seen_files.add(key)
             files.append(key)
@@ -336,16 +359,26 @@ def _deduplicate(results: list[SearchResult]) -> list[SearchResult]:
     When both proposal.md and proposal_v2.md produce results for the same
     section, keep only the highest-scoring one. This prevents the same table
     appearing 3 times in output with slightly different numbers.
+
+    Two results are duplicates only if they are the SAME section (same
+    normalised path and the same FULL heading chain) in DIFFERENT versioned
+    copies, or the very same span. Through 3.5.2 the key was path + FIRST
+    heading, which collapsed every section under one H1, and the second chunk
+    of a long section, into a single result (#22).
     """
-    seen: dict[str, SearchResult] = {}
-    for r in results:
-        # Normalize: strip version suffixes like _v2, _v3 from file path
-        normalized_path = _VERSION_SUFFIX_RE.sub("", r.file_path)
-        first_heading = r.headings[0] if r.headings else ""
-        key = f"{normalized_path}::{first_heading}"
-        if key not in seen or r.score > seen[key].score:
-            seen[key] = r
-    return sorted(seen.values(), key=lambda r: r.score, reverse=True)
+    kept: list[SearchResult] = []
+    for r in sorted(results, key=lambda r: r.score, reverse=True):
+        norm = _VERSION_SUFFIX_RE.sub("", r.file_path)
+        chain = tuple(r.headings or ())
+        span = (r.line_start, r.line_end)
+        duplicate = any(
+            _VERSION_SUFFIX_RE.sub("", k.file_path) == norm
+            and tuple(k.headings or ()) == chain
+            and (k.file_path != r.file_path or (k.line_start, k.line_end) == span)
+            for k in kept)
+        if not duplicate:
+            kept.append(r)
+    return kept
 
 
 def _overall_confidence(top_score: float) -> str:

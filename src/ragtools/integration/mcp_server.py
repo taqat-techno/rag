@@ -418,6 +418,7 @@ def search_knowledge_base(
     projects: list[str] | None = None,
     top_k: int = 10,
     structured: bool = False,
+    snippet_chars: int = 600,
 ) -> str | dict:
     """Search the local knowledge base (code + docs) for information relevant to a query.
 
@@ -460,6 +461,8 @@ def search_knowledge_base(
                   precedence over ``project`` when both are given.
         top_k:    Maximum number of results to return (default 10).
         structured: When True, returns a structured dict instead of a string.
+        snippet_chars: Characters of text shown per result in the text output
+                  (50-20000, default 600). Raise it to read a section in full.
     """
     if not query or not query.strip():
         if structured:
@@ -476,9 +479,11 @@ def search_knowledge_base(
         if error is not None:
             return error
     if _mode == "proxy":
-        result = _proxy_search(query.strip(), project, projects, top_k, structured)
+        result = _proxy_search(query.strip(), project, projects, top_k, structured,
+                               snippet_chars)
     else:
-        result = _direct_search(query.strip(), project, projects, top_k, structured)
+        result = _direct_search(query.strip(), project, projects, top_k, structured,
+                                snippet_chars)
     return _with_scope_note(result, note, project)
 
 
@@ -1469,9 +1474,12 @@ def _proxy_search(
     projects: list[str] | None,
     top_k: int,
     structured: bool = False,
+    snippet_chars: int = 600,
 ) -> str | dict:
     try:
         params = {"query": query, "top_k": top_k, "compact": True}
+        if snippet_chars != 600:
+            params["snippet_chars"] = snippet_chars
         if projects:
             params["projects"] = ",".join(p for p in projects if p)
         elif project:
@@ -1913,6 +1921,7 @@ def _direct_search(
     projects: list[str] | None,
     top_k: int,
     structured: bool = False,
+    snippet_chars: int = 600,
 ) -> str | dict:
     error = _check_ready()
     if error:
@@ -1972,7 +1981,7 @@ def _direct_search(
                                                 project_ids=projects),
             collection_scoped=router.is_per_project,
         )
-        context = format_context_compact(results, query)
+        context = format_context_compact(results, query, snippet_chars=snippet_chars)
         if structured:
             return {
                 "context": context,

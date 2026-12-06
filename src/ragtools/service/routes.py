@@ -532,6 +532,9 @@ def search(
     ),
     top_k: int = Query(10, description="Max results"),
     compact: bool = Query(False, description="Token-efficient output for MCP"),
+    snippet_chars: Optional[int] = Query(
+        None, ge=50, le=20000,
+        description="Compact mode: characters of text per result (default 600)"),
     structured: bool = Query(
         False,
         description=(
@@ -561,6 +564,7 @@ def search(
             project_ids=project_ids,
             top_k=top_k,
             compact=compact,
+            snippet_chars=snippet_chars,
         )
     except ScopeUnresolvedError as e:
         _record_search(request, tool="search", projects=scope, started=started,
