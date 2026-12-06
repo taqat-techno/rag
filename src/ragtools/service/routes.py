@@ -4,6 +4,7 @@ import hashlib
 import logging
 import os
 import signal
+import sys
 import threading
 import uuid as _uuid
 from dataclasses import asdict
@@ -2981,6 +2982,27 @@ def system_health_endpoint():
 
 # --- Shutdown ---
 
+def _request_exit() -> None:
+    """Ask uvicorn to exit the way Ctrl-C does, so lifespan teardown runs.
+
+    NOT ``os.kill`` on Windows. There ``os.kill(pid, SIGINT)`` is
+    ``TerminateProcess`` with exit code 2: an unconditional kill that skips every
+    ``finally``. Until 3.5.3 every "graceful" stop — ``rag service stop``, a tray
+    restart, the installer's pre-upgrade stop — therefore orphaned the managed
+    engine, which the next boot had to reattach to. ``signal.raise_signal``
+    raises it inside this process, where uvicorn's own handler sees it and the
+    engine is stopped (verified: exit 0, "Managed Qdrant shutdown: stopped
+    engine", no engine left; before: exit 2, engine left running).
+    """
+    if sys.platform == "win32":
+        try:
+            signal.raise_signal(signal.SIGINT)
+            return
+        except Exception:  # noqa: BLE001 — never leave the service up
+            logger.exception("in-process SIGINT failed; terminating instead")
+    os.kill(os.getpid(), signal.SIGINT)
+
+
 @router.post("/api/shutdown")
 def shutdown(request: Request = None, confirm: Optional[str] = Query(None)):
     """Graceful shutdown. Stops watcher, then signals uvicorn to exit.
@@ -3016,12 +3038,10 @@ def shutdown(request: Request = None, confirm: Optional[str] = Query(None)):
     event = get_shutdown_event()
     event.set()
 
-    # Send SIGINT to self to trigger uvicorn shutdown
-    # On Windows, os.kill with SIGINT works for the current process
     def _do_shutdown():
         import time
         time.sleep(0.5)  # Let the response return first
-        os.kill(os.getpid(), signal.SIGINT)
+        _request_exit()
 
     threading.Thread(target=_do_shutdown, daemon=True).start()
     return {"status": "shutting_down"}
