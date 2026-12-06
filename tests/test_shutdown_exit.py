@@ -18,7 +18,7 @@ from ragtools.service import routes
 
 def test_windows_raises_the_signal_in_process_instead_of_terminating(monkeypatch):
     calls = []
-    monkeypatch.setattr(routes.sys, "platform", "win32")
+    monkeypatch.setattr("ragtools.platform.current_platform", lambda: "windows")
     monkeypatch.setattr(routes.signal, "raise_signal", lambda s: calls.append(("raise", s)))
     monkeypatch.setattr(routes.os, "kill", lambda pid, s: calls.append(("kill", s)))
 
@@ -33,7 +33,7 @@ def test_windows_falls_back_to_terminating_if_raising_fails(monkeypatch):
     def boom(s):
         raise OSError("no handler")
 
-    monkeypatch.setattr(routes.sys, "platform", "win32")
+    monkeypatch.setattr("ragtools.platform.current_platform", lambda: "windows")
     monkeypatch.setattr(routes.signal, "raise_signal", boom)
     monkeypatch.setattr(routes.os, "kill", lambda pid, s: calls.append(("kill", s)))
 
@@ -44,7 +44,7 @@ def test_windows_falls_back_to_terminating_if_raising_fails(monkeypatch):
 
 def test_posix_keeps_os_kill(monkeypatch):
     calls = []
-    monkeypatch.setattr(routes.sys, "platform", "linux")
+    monkeypatch.setattr("ragtools.platform.current_platform", lambda: "linux")
     monkeypatch.setattr(routes.signal, "raise_signal", lambda s: calls.append(("raise", s)))
     monkeypatch.setattr(routes.os, "kill", lambda pid, s: calls.append(("kill", s)))
 

@@ -4,7 +4,6 @@ import hashlib
 import logging
 import os
 import signal
-import sys
 import threading
 import uuid as _uuid
 from dataclasses import asdict
@@ -2994,7 +2993,9 @@ def _request_exit() -> None:
     engine is stopped (verified: exit 0, "Managed Qdrant shutdown: stopped
     engine", no engine left; before: exit 2, engine left running).
     """
-    if sys.platform == "win32":
+    from ragtools.platform import current_platform
+
+    if current_platform() == "windows":
         try:
             signal.raise_signal(signal.SIGINT)
             return
