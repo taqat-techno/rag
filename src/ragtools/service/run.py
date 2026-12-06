@@ -8,37 +8,52 @@ Usage:
 import argparse
 import logging
 import os
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from ragtools.config import Settings
 
 
 def setup_logging(settings: Settings) -> None:
-    """Configure service logging with rotating file handler."""
-    log_dir = Path(settings.data_dir) / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_file = log_dir / "service.log"
+    """Configure service logging: one rotating file, written by this process only.
 
-    handler = RotatingFileHandler(
-        log_file,
-        maxBytes=10 * 1024 * 1024,  # 10 MB
-        backupCount=3,
+    See :mod:`ragtools.service.logfiles` for why ``service.log`` must have a
+    single writer (#20).
+    """
+    import sys
+
+    from ragtools.service.logfiles import (
+        SERVICE_LOG_BACKUPS,
+        SERVICE_LOG_MAX_BYTES,
+        SafeRotatingFileHandler,
+        service_log_path,
     )
-    handler.setFormatter(
-        logging.Formatter("%(asctime)s %(levelname)-8s %(name)s %(message)s")
+
+    log_file = service_log_path(settings.data_dir)
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    fmt = logging.Formatter("%(asctime)s %(levelname)-8s %(name)s %(message)s")
+
+    handler = SafeRotatingFileHandler(
+        log_file, maxBytes=SERVICE_LOG_MAX_BYTES, backupCount=SERVICE_LOG_BACKUPS,
+        encoding="utf-8",
     )
+    handler.setFormatter(fmt)
 
     root = logging.getLogger()
     root.addHandler(handler)
     root.setLevel(getattr(logging, settings.log_level.upper(), logging.INFO))
 
-    # Also log to stderr for foreground mode
-    stderr_handler = logging.StreamHandler()
-    stderr_handler.setFormatter(
-        logging.Formatter("%(asctime)s %(levelname)-8s %(name)s %(message)s")
-    )
-    root.addHandler(stderr_handler)
+    # Every tray health poll is an httpx request to the engine; at INFO that
+    # was ~86,000 lines a day and the volume behind the 304 MB log.
+    for noisy in ("httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    # Echo to stderr only in a terminal. When supervised, stderr IS a file
+    # (service.stdout.log), and echoing there would write every record twice.
+    stream = getattr(sys, "stderr", None)
+    if stream is not None and getattr(stream, "isatty", lambda: False)():
+        stderr_handler = logging.StreamHandler()
+        stderr_handler.setFormatter(fmt)
+        root.addHandler(stderr_handler)
 
 
 def _post_startup(settings: Settings, from_scheduler: bool) -> None:

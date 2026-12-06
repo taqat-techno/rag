@@ -223,7 +223,12 @@ def generate_qdrant_config(
     if api_key:
         service["api_key"] = api_key
     return {
-        "log_level": "INFO",
+        # INFO keeps the engine's startup and lifecycle lines; the filter drops
+        # actix's one-line-per-request access log, which was nearly all of a
+        # 36 MB qdrant.log (#20). The engine rotates only at start, so volume
+        # while it runs is the only control there is. Verified against the
+        # pinned 1.15.5: access lines 3 -> 0, startup INFO lines kept.
+        "log_level": "INFO,actix_web::middleware::logger=warn",
         "telemetry_disabled": True,
         "service": service,
         "storage": {
