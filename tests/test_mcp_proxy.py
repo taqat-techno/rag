@@ -39,7 +39,7 @@ class TestProxyMode:
                 "results": [],
             },
         )
-        result = mcp_server.search_knowledge_base("test query")
+        result = mcp_server.search_knowledge_base("test query", project="p")
         assert "[RAG CONTEXT]" in result
         self.mock_client.get.assert_called_once()
         call_args = self.mock_client.get.call_args
@@ -100,7 +100,7 @@ class TestProxyMode:
     def test_service_error_returns_clear_message(self):
         import httpx
         self.mock_client.get.side_effect = httpx.ConnectError("Connection refused")
-        result = mcp_server.search_knowledge_base("test")
+        result = mcp_server.search_knowledge_base("test", project="p")
         assert "Service unavailable" in result
         assert "rag service start" in result
 
@@ -109,7 +109,7 @@ class TestProxyMode:
             status_code=500,
             text="Internal Server Error",
         )
-        result = mcp_server.search_knowledge_base("test")
+        result = mcp_server.search_knowledge_base("test", project="p")
         assert "ERROR" in result
         assert "500" in result
 
@@ -134,7 +134,7 @@ class TestDirectMode:
 
     def test_direct_mode_with_init_error(self):
         mcp_server._init_error = "Knowledge base not initialized."
-        result = mcp_server.search_knowledge_base("test")
+        result = mcp_server.search_knowledge_base("test", project="p")
         assert "ERROR" in result
         assert "not initialized" in result
 

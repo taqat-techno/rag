@@ -436,6 +436,26 @@ def identity():
 
 # --- Search ---
 
+@router.get("/api/scope")
+def scope_for_directory(
+    cwd: str = Query(..., description="An absolute folder path, e.g. an agent's working directory"),
+):
+    """Which configured project a folder belongs to (#18). Read-only.
+
+    Answers from the LIVE project list, so a project added since a client
+    started is known. ``project`` is set only when exactly one project contains
+    the folder (the deepest one); a folder that merely contains projects comes
+    back ``ambiguous`` with those projects as ``candidates``. Nothing here
+    searches, and nothing here widens: choosing among candidates is the
+    caller's decision.
+    """
+    from ragtools.retrieval.scope import resolve_from_cwd
+
+    r = resolve_from_cwd(cwd, get_settings().projects)
+    return {"cwd": cwd, "project": r.project_id, "reason": r.reason,
+            "candidates": list(r.candidates)}
+
+
 @router.get("/api/search")
 def search(
     query: str = Query(..., description="Search query"),

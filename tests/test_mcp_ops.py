@@ -1041,7 +1041,7 @@ def test_search_structured_passes_flag_to_backend(proxy_state, monkeypatch):
         status_code=200,
         json=lambda: {"context": "", "results": [], "meta": {}},
     )
-    m.search_knowledge_base("q", structured=True)
+    m.search_knowledge_base("q", project="p", structured=True)
     call = proxy_state.http.get.call_args
     assert call.kwargs["params"].get("structured") == "true"
 

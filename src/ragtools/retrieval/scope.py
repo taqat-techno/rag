@@ -82,3 +82,63 @@ def resolve_scope(
         "no project scope resolved; refusing to search globally. Pass an "
         "explicit project/projects, or opt in to an authorized global search."
     )
+
+
+# ---------------------------------------------------------------------------
+# Implicit scope from the caller's working directory (#18)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CwdScope:
+    """Which project a working directory belongs to, if exactly one.
+
+    ``reason`` is ``inside`` (resolved), ``ambiguous`` (the folder contains
+    projects but is inside none), or ``no_match``. ``candidates`` lists the
+    projects under the folder, for the caller to pick from; it is never used
+    to search.
+    """
+
+    project_id: Optional[str]
+    reason: str
+    candidates: tuple[str, ...] = ()
+
+
+def _norm(path: str) -> str:
+    import os
+    return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+
+
+def _is_within(child: str, parent: str) -> bool:
+    import os
+    return child == parent or child.startswith(parent.rstrip(os.sep) + os.sep)
+
+
+def resolve_from_cwd(cwd: Optional[str], projects) -> CwdScope:
+    """The one project ``cwd`` is inside, or why there is none.
+
+    Never widens. The deepest ENABLED project whose folder contains ``cwd``
+    wins, so a nested project beats its parent. A folder that only contains
+    projects is ``ambiguous`` — even when it contains exactly one: standing
+    above a project is not working in it. Paths are compared normalised
+    (case-insensitive on Windows); a sibling that merely shares a prefix
+    (``alpha`` vs ``alpha-2``) is not a parent.
+    """
+    if not cwd or not str(cwd).strip():
+        return CwdScope(None, "no_match")
+    here = _norm(str(cwd))
+    containing: list[tuple[int, str]] = []
+    below: list[str] = []
+    for p in projects:
+        if not getattr(p, "enabled", True) or not getattr(p, "path", None):
+            continue
+        root = _norm(p.path)
+        if _is_within(here, root):
+            containing.append((len(root), p.id))
+        elif _is_within(root, here):
+            below.append(p.id)
+    if containing:
+        return CwdScope(max(containing)[1], "inside")
+    if below:
+        return CwdScope(None, "ambiguous", tuple(sorted(below)))
+    return CwdScope(None, "no_match")
