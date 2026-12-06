@@ -319,10 +319,13 @@ def search_knowledge_base(
     ``search_project_context``, which searches the codebase first and returns a
     Relevant Files / Existing Implementation breakdown grounded in the repo.
 
-    Scope:
-      - Pass neither ``project`` nor ``projects`` → search ALL indexed content.
+    Scope (every search is scoped; nothing ever searches all projects):
       - Pass ``project="foo"`` → search only project ``foo``.
       - Pass ``projects=["a","b","c"]`` → search the union of those projects.
+      - Pass neither → the project you are working in, resolved from the
+        session's project folder; the result's first line names it. If that
+        folder is not inside exactly one indexed project, the call is refused
+        with the candidate project ids — retry with ``project=``.
 
     Output shape:
       - ``structured=False`` (default) → returns a formatted string suitable
@@ -356,9 +359,16 @@ def search_knowledge_base(
             }
         return "[RAG ERROR] Query cannot be empty."
 
+    note = None
+    if project is None and projects is None:
+        project, note, error = _implicit_scope(query, structured)
+        if error is not None:
+            return error
     if _mode == "proxy":
-        return _proxy_search(query.strip(), project, projects, top_k, structured)
-    return _direct_search(query.strip(), project, projects, top_k, structured)
+        result = _proxy_search(query.strip(), project, projects, top_k, structured)
+    else:
+        result = _direct_search(query.strip(), project, projects, top_k, structured)
+    return _with_scope_note(result, note, project)
 
 
 @mcp_app.tool()
@@ -394,15 +404,25 @@ def search_project_context(
 
     Args:
         query:    The development request, in natural language.
-        project:  Optional single project ID to scope the search.
+        project:  Single project ID to scope the search. Omit it (and
+                  ``projects``) to use the project you are working in; the
+                  result's first line names it, and a folder that is not inside
+                  exactly one project is refused with candidates.
         projects: Optional list of project IDs (union search).
         top_k:    Max combined results to return (default 10).
     """
     if not query or not query.strip():
         return "[RAG ERROR] Query cannot be empty."
+    note = None
+    if project is None and projects is None:
+        project, note, error = _implicit_scope(query, False)
+        if error is not None:
+            return error
     if _mode == "proxy":
-        return _proxy_dev_search(query.strip(), project, projects, top_k)
-    return _direct_dev_search(query.strip(), project, projects, top_k)
+        result = _proxy_dev_search(query.strip(), project, projects, top_k)
+    else:
+        result = _direct_dev_search(query.strip(), project, projects, top_k)
+    return _with_scope_note(result, note, project)
 
 
 @mcp_app.tool()
@@ -1651,6 +1671,102 @@ def _authorized_scope(project, projects, structured: bool, query: str):
         return None, _envelope(str(e), _errcodes.SCOPE_UNRESOLVED, structured, query)
     except ValueError as e:
         return None, _envelope(str(e), _errcodes.UNAUTHORIZED, structured, query)
+
+
+def _working_directory() -> tuple[Optional[str], str]:
+    """``(folder, where_it_came_from)`` for the session this server serves.
+
+    ``CLAUDE_PROJECT_DIR`` first: Claude Code documents that it sets it in a
+    spawned MCP server's environment to the project root. The process working
+    directory is the fallback — its value for a stdio server is not documented,
+    so the answer always says which one was used.
+    """
+    d = os.environ.get("CLAUDE_PROJECT_DIR")
+    if d and d.strip():
+        return d.strip(), "CLAUDE_PROJECT_DIR"
+    try:
+        return os.getcwd(), "the working directory"
+    except OSError:
+        return None, "the working directory"
+
+
+def _implicit_scope(query: str, structured: bool):
+    """``(project, note, error)`` for a search that named no project (#18).
+
+    Through 3.5.2 such a call was refused with a bare ``SCOPE_UNRESOLVED`` and
+    agents gave up. Now the project the session is working in is used — exactly
+    one, or none:
+
+    * resolved → ``(project, note, None)``; the note names the project and how
+      it was found, and is prepended to the result;
+    * not resolved → ``(None, None, error)``; the error lists the candidate
+      projects and how to retry. Nothing is searched.
+
+    Owner only. A restricted client profile returns ``(None, None, None)`` and
+    keeps its existing behaviour (narrowing to its own projects), so this can
+    never widen what a restricted client reads. In proxy mode the LIVE project
+    list answers (``/api/scope``); the local settings are the fallback.
+    """
+    try:
+        profile = _active_profile()
+    except Exception:  # noqa: BLE001 — the existing path reports profile errors
+        return None, None, None
+    if getattr(profile, "allowed_projects", None) is not None:
+        return None, None, None
+    # A store that cannot answer at all is the more useful message: asking for
+    # a project first would only cost the agent a turn before the same failure.
+    if _mode != "proxy" and _check_ready():
+        return None, None, None
+
+    cwd, source = _working_directory()
+    resolved = None
+    if _mode == "proxy" and _http_client is not None and cwd:
+        try:
+            r = _http_client.get("/api/scope", params={"cwd": cwd})
+            if r.status_code == 200:
+                body = r.json()
+                resolved = (body.get("project"), tuple(body.get("candidates") or ()))
+        except Exception as e:  # noqa: BLE001 — fall back to local settings
+            logger.debug("scope lookup failed, using local settings: %s", e)
+    if resolved is None:
+        from ragtools.retrieval.scope import resolve_from_cwd
+        r2 = resolve_from_cwd(cwd, list(getattr(_settings, "projects", None) or []))
+        resolved = (r2.project_id, r2.candidates)
+    project, candidates = resolved
+
+    if project:
+        note = (f"[RAG scope: project={project} — resolved from {source} ({cwd}). "
+                f"Pass project=\"<id>\" to search another project.]")
+        return project, note, None
+
+    where = f"{source} ({cwd})" if cwd else "no working directory is known, and it"
+    if candidates:
+        hint = (f"That folder contains these projects: {', '.join(candidates)}. "
+                "Retry with project=\"<one of them>\", or projects=[...] for several.")
+    else:
+        hint = ("It is not inside any indexed project. Call list_projects() and "
+                "retry with project=\"<id>\".")
+    message = (f"No project was given, and {where} does not identify exactly one "
+               f"indexed project. {hint} Searches are never run across every "
+               "project implicitly.")
+    error = _envelope(message, _errcodes.SCOPE_UNRESOLVED, structured, query)
+    if structured:
+        error["meta"]["candidates"] = list(candidates)
+    return None, None, error
+
+
+def _with_scope_note(result, note: Optional[str], project: Optional[str]):
+    """Say, in the result itself, which project an implicit scope chose."""
+    if not note:
+        return result
+    if isinstance(result, dict):
+        result = dict(result)
+        meta = dict(result.get("meta") or {})
+        meta["scope"] = {"project": project, "source": "implicit", "note": note}
+        result["meta"] = meta
+        result["context"] = f"{note}\n\n{result.get('context', '')}"
+        return result
+    return f"{note}\n\n{result}"
 
 
 def _migration_error(structured: bool, query: str):
