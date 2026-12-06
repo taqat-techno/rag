@@ -46,6 +46,18 @@ MAX_FIELD = 100
 MAX_PROJECTS = 20
 MAX_QUERY = 1000
 
+_CONTROL = None
+
+
+def _clean(value, cap: int) -> str:
+    """Caller-supplied text, safe to store and to print: C0/C1 control
+    characters and DEL become '?', then the result is capped."""
+    global _CONTROL
+    if _CONTROL is None:
+        import re
+        _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+    return _CONTROL.sub("?", str(value))[:cap]
+
 #: Job kinds the service knows how to run.
 KIND_INDEX = "index"
 KIND_REINDEX = "reindex"
@@ -591,7 +603,7 @@ class RuntimeStore:
         headers any local process can set, and an uncapped value is both a
         storage-exhaustion lever and something `rag usage` prints.
         """
-        projects = [str(p)[:MAX_FIELD] for p in list(projects or [])[:MAX_PROJECTS]]
+        projects = [_clean(p, MAX_FIELD) for p in list(projects or [])[:MAX_PROJECTS]]
         with self._lock:
             if self._closed:
                 return
@@ -599,10 +611,10 @@ class RuntimeStore:
                 "INSERT INTO searches (ts, tool, client, user_agent, projects_json, "
                 "result_count, top_score, latency_ms, outcome, query) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (_now(), str(tool)[:40], str(client or "unknown")[:MAX_FIELD],
-                 (user_agent or "")[:200], json.dumps(projects), result_count,
-                 top_score, int(latency_ms), str(outcome)[:20],
-                 None if query is None else str(query)[:MAX_QUERY]),
+                (_now(), _clean(tool, 40), _clean(client or "unknown", MAX_FIELD),
+                 _clean(user_agent or "", 200), json.dumps(projects), result_count,
+                 top_score, int(latency_ms), _clean(outcome, 20),
+                 None if query is None else _clean(query, MAX_QUERY)),
             )
             self.conn.commit()
 

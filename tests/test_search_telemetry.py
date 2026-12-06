@@ -315,3 +315,48 @@ def test_cli_prints_hostile_client_names_as_text_not_markup(tmp_path, monkeypatc
     assert result.exit_code == 0, result.output
     assert "[bold red]pwned[/bold red]" in result.output
     assert "[link=http://x]p[/link]" in result.output
+
+
+ESC, BEL, NUL, CSI = chr(27), chr(7), chr(0), chr(0x9B)
+
+
+def _has_control(text: str) -> bool:
+    return any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in text)
+
+
+def test_control_characters_never_reach_storage(store):
+    import json as _json
+
+    store.record_search(tool="search", client=f"evil{ESC}[2Jclient", user_agent=f"ua{BEL}",
+                        projects=[f"p{ESC}]8;;http://x{BEL}"], result_count=1, top_score=0.5,
+                        latency_ms=1, outcome="ok", query=f"q{NUL}{CSI}")
+    row = store.conn.execute(
+        "SELECT client, user_agent, projects_json, query FROM searches").fetchone()
+    values = [row[0], row[1], row[3], *_json.loads(row[2])]
+    assert not any(_has_control(str(v)) for v in values), values
+
+
+def test_control_characters_in_old_rows_never_reach_the_terminal(tmp_path, monkeypatch):
+    """A row written unsanitised (an older build, or by hand) is printed safely."""
+    from typer.testing import CliRunner
+    from ragtools import cli
+
+    data = tmp_path / "data"
+    s = RuntimeStore(str(data / "runtime.db"))
+    s.conn.execute(
+        "INSERT INTO searches (ts, tool, client, user_agent, projects_json, result_count, "
+        "top_score, latency_ms, outcome) VALUES (?,?,?,?,?,?,?,?,?)",
+        (datetime.now(timezone.utc).isoformat(timespec="seconds"), "search",
+         f"raw{ESC}[31mclient", "", f'["raw{ESC}[31mproj"]'.replace(ESC, "\\u001b"),
+         1, 0.5, 1, "ok"))
+    s.conn.commit()
+    s.close()
+    monkeypatch.setattr(cli, "_service_usage", lambda days: None)
+    monkeypatch.setenv("RAG_DATA_DIR", str(data))
+
+    result = CliRunner().invoke(cli.app, ["usage"])
+
+    assert result.exit_code == 0, result.output
+    assert ESC not in result.output
+    assert "raw?[31mclient" in result.output
+

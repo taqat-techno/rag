@@ -813,15 +813,23 @@ def usage(days: int = typer.Option(7, "--days", "-d", help="How many days back")
     if summary["total"]:
         console.print(f"latency p50 {lat.get('p50')} ms · p90 {lat.get('p90')} ms · "
                       f"max {lat.get('max')} ms")
-    from rich.markup import escape
+    import re as _re
+
+    from rich.markup import escape as _escape
     from rich.table import Table
     from rich.text import Text
+
+    def escape(value: str) -> str:
+        # Markup-escaped AND free of control characters: an ESC sequence in a
+        # stored project id would otherwise reach the terminal raw.
+        return _escape(_re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", value))
 
     # Client and project names come from request headers and arguments any
     # local caller can set: render them as plain text, never as markup.
     t = Table("client", "searches", "empty", "refused", "errors", "p50 ms")
     for c in summary.get("by_client", []):
-        t.add_row(Text(str(c["client"])), str(c["count"]), str(c["empty"]),
+        t.add_row(Text(_re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", str(c["client"]))),
+                  str(c["count"]), str(c["empty"]),
                   str(c["refused"]), str(c["errors"]), str(c["p50_ms"]))
     if summary.get("by_client"):
         console.print(t)
