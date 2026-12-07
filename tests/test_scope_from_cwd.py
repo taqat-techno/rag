@@ -133,9 +133,43 @@ def test_case_is_judged_by_the_filesystem_not_normcase(case_insensitive_tree, mo
     ws, projects = case_insensitive_tree
     monkeypatch.setattr(scope, "_norm",
                         lambda p: os.path.normpath(os.path.abspath(p)))
+    monkeypatch.setattr(os.path, "normcase", lambda p: p)  # macOS normcase
     other_case = str(ws / "alpha" / "src").swapcase()
 
     assert resolve_from_cwd(other_case, projects).project_id == "alpha"
+
+
+@pytest.mark.parametrize("cwd", ["\\\\attacker\\share\\x", "//attacker/share/x",
+                                 "\\\\?\\UNC\\attacker\\share", "relative/dir"])
+def test_a_network_or_relative_cwd_never_touches_the_filesystem(tree, monkeypatch, cwd):
+    """`cwd` arrives unauthenticated through GET /api/scope. Stat-ing a UNC
+    path makes Windows open an SMB session and offer NTLM credentials."""
+    import pathlib
+
+    import ragtools.retrieval.scope as scope
+
+    _, projects = tree
+    touched = []
+    real_stat = pathlib.Path.stat
+
+    def spy(self, *a, **k):
+        touched.append(str(self))
+        return real_stat(self, *a, **k)
+
+    monkeypatch.setattr(pathlib.Path, "stat", spy)
+    # Case-preserving normcase, as on macOS: the branch that may ask the disk.
+    monkeypatch.setattr(os.path, "normcase", lambda p: p)
+    assert resolve_from_cwd(cwd, projects).project_id is None
+    assert not any("attacker" in t for t in touched), touched
+    assert not any(t.startswith("relative") for t in touched), touched
+
+
+def test_on_windows_the_filesystem_is_never_asked(tree, monkeypatch):
+    """normcase folds case there, so text decides; a local stat adds nothing."""
+    import ragtools.retrieval.scope as scope
+
+    monkeypatch.setattr(os.path, "normcase", str.lower)
+    assert scope._may_ask_filesystem(os.path.abspath("x")) is False
 
 
 def test_missing_cwd_is_no_match(tree):

@@ -123,6 +123,32 @@ def _ident(path) -> Optional[tuple[int, int]]:
     return (st.st_dev, st.st_ino) if st.st_ino else None
 
 
+def _may_ask_filesystem(path: str) -> bool:
+    """Whether ``path`` may be ``stat``-ed to settle a case question.
+
+    ``cwd`` reaches this code from ``GET /api/scope``, unauthenticated, so it is
+    a caller's string. Touching the filesystem for it must not reach the
+    network: on Windows ``stat(r"\\host\share")`` opens an SMB session to
+    ``host`` and offers the service account's NTLM credentials. So:
+
+    * never where ``os.path.normcase`` already folds case (Windows) — the text
+      comparison is exact there and the filesystem adds nothing;
+    * never a relative path, and never one written as a network or device
+      path (``//host/...``, ``\\host\...``).
+
+    What is left is an absolute local-looking path on a platform whose
+    ``normcase`` preserves case (macOS, Linux) — the case this exists for.
+    """
+    import os
+
+    if os.path.normcase("A") != "A":
+        return False
+    text = str(path)
+    if text.startswith(("//", "\\")) or not os.path.isabs(text):
+        return False
+    return True
+
+
 def _contains(parent: str, child: str) -> bool:
     """Whether folder ``child`` is ``parent`` or inside it.
 
@@ -137,6 +163,8 @@ def _contains(parent: str, child: str) -> bool:
     """
     if _is_within(_norm(child), _norm(parent)):
         return True
+    if not (_may_ask_filesystem(parent) and _may_ask_filesystem(child)):
+        return False
     from pathlib import Path
 
     target = _ident(Path(parent))
