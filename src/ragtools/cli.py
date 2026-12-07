@@ -608,7 +608,7 @@ def rebuild():
     """Drop all data and rebuild index from scratch."""
     settings = _get_settings()
 
-    console.print("[yellow]This will delete all indexed data and rebuild from Markdown source.[/yellow]")
+    console.print("[yellow]This will delete all indexed data and rebuild it from the configured projects.[/yellow]")
     typer.confirm("Continue?", abort=True)
 
     if _probe_service(settings):
@@ -672,17 +672,28 @@ def rebuild():
             state_path.unlink()
             console.print(f"  Deleted {state_path}")
 
+        # Re-index through the SERVICE's indexer, which reads the configured
+        # [[projects]] (#51). Through 3.5.3 this called the legacy v1
+        # `indexer.run_full_index`, which treats every subdirectory of
+        # `content_root` as a project: the real index was deleted above and
+        # replaced by whatever folders sat under the current directory.
+        owner = None
         try:
-            from ragtools.indexing.indexer import run_full_index
-            ignore_rules = _get_ignore_rules(settings)
+            from ragtools.service.owner import QdrantOwner
             start = time.time()
-            console.print(f"\n[bold]Rebuilding index[/bold] from {settings.content_root}")
-            stats = run_full_index(settings, ignore_rules=ignore_rules)
+            names = ", ".join(p.id for p in settings.enabled_projects) or "none"
+            console.print(f"\n[bold]Rebuilding index[/bold] for the configured projects: {names}")
+            owner = QdrantOwner(settings)
+            stats = owner.run_full_index()
             elapsed = time.time() - start
             _print_index_stats(stats, full=True, elapsed=elapsed)
         except Exception as e:
             console.print(f"[red]Rebuild failed:[/red] {e}")
             raise typer.Exit(1)
+        finally:
+            # The owner holds the embedded store's exclusive lock.
+            if owner is not None:
+                owner.close()
 
 
 @app.command()
