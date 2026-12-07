@@ -54,6 +54,10 @@ BUILTIN_PATTERNS = [
     "vendor/",
     ".next/",
     ".nuxt/",
+    ".dart_tool/",      # Dart/Flutter tool cache (pub, build_runner output)
+    "*.g.dart",         # Dart code generators (json_serializable, build_runner)
+    "*.freezed.dart",
+    "*.mocks.dart",
     "target/",
     "bin/",
     "obj/",
