@@ -704,6 +704,13 @@ def create_app() -> FastAPI:
     except Exception:  # noqa: BLE001 — never let error mapping stop the app
         logger.exception("could not install domain error handlers")
 
+    # Refuse a request addressed to a non-loopback Host, and a write carrying
+    # another site's Origin. NOT wrapped in a try: a service that silently
+    # came up without this check would be the failure worth preventing.
+    from ragtools.service.hostcheck import install_host_checks
+
+    install_host_checks(app)
+
     from ragtools.service.routes import router
     app.include_router(router)
 

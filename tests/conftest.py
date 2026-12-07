@@ -53,6 +53,12 @@ def pytest_configure(config):
     os.environ["COLUMNS"] = "200"
     os.environ["LINES"] = "50"
 
+    # Starlette's TestClient addresses the app as `testserver`, which the
+    # Host check (service/hostcheck.py) refuses like any other non-loopback
+    # name. Allowed here, through the same setting an operator would use —
+    # tests/test_host_origin.py removes it to test the check itself.
+    os.environ["RAG_ALLOWED_HOSTS"] = '["testserver"]'
+
 
 @pytest.fixture(autouse=True)
 def isolate_config(tmp_path, monkeypatch):
