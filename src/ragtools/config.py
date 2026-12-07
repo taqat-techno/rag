@@ -542,6 +542,21 @@ class Settings(BaseSettings):
     # gets deleted out from under the rebuild filling it.
     reap_grace_hours: float = 24.0
 
+    # Search telemetry (#21). Every search the service answers is recorded in
+    # runtime.db: tool, client, projects, result count, top score, latency and
+    # outcome. The QUERY TEXT is recorded only when this is on: it can hold a
+    # client-facing bot's users' questions, so storing it is the owner's
+    # decision, and it stays local either way.
+    usage_record_query_text: bool = False
+    # Days of search telemetry kept; older rows are pruned daily.
+    usage_retention_days: int = 90
+    # And at most this many rows, whatever their age, so a flood of calls
+    # inside the window cannot grow runtime.db without bound.
+    searches_keep: int = 200000
+    # Activity events kept in runtime.db; older ones are pruned daily. Nothing
+    # pruned them before #21 (a live install held 13,841).
+    events_keep: int = 20000
+
     # Per-tool access control for the MCP server.
     # Core tools (search_knowledge_base, list_projects, index_status) are always
     # registered regardless of this dict — they define the product. Optional

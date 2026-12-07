@@ -39,8 +39,20 @@ if os.path.exists(MODEL_CACHE):
 
 binaries = []
 
-# Collect all for heavy packages with dynamic imports
-for pkg in ['sentence_transformers', 'transformers', 'torch']:
+# Collect all for heavy packages with dynamic imports.
+#
+# `kernels` is pulled in by transformers >= 5.2x (transformers.integrations.
+# hub_kernels, imported by modeling_utils) and reads
+# kernels/_internals/python_depends.json AT IMPORT TIME. Without its data the
+# frozen service died loading the model ("Cannot load dependency data, is
+# `kernels` correctly installed?") and never answered — every packaged upgrade
+# leg failed that way on 2026-12-06. Optional packages are collected only when
+# installed, so an older transformers still builds.
+import importlib.util as _ilu
+
+_OPTIONAL_PACKAGES = ['kernels']
+for pkg in ['sentence_transformers', 'transformers', 'torch'] + [
+        p for p in _OPTIONAL_PACKAGES if _ilu.find_spec(p) is not None]:
     pkg_datas, pkg_binaries, pkg_hiddenimports = collect_all(pkg)
     datas += pkg_datas
     binaries += pkg_binaries

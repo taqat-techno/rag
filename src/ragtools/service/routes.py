@@ -62,6 +62,58 @@ def _mcp_source(request: Request) -> str:
     sid = request.headers.get("x-mcp-session") or request.headers.get("X-MCP-Session")
     return f"mcp:{sid}" if sid else "mcp"
 
+def _search_client(request: Optional[Request]) -> tuple[str, str]:
+    """``(client, user_agent)`` for search telemetry (#21).
+
+    A named client profile wins, then an MCP session, then the User-Agent's
+    product token (``node``, ``python-httpx``, ``python-urllib``) — which is
+    how the OpenClaw HTTP clients and the plugin's probes are told apart.
+    """
+    if request is None:
+        return "unknown", ""
+    try:
+        h = request.headers
+        ua = h.get("user-agent") or ""
+        profile = (h.get("x-client-profile") or "").strip()
+        if profile and profile != "owner":
+            return f"profile:{profile}", ua
+        sid = (h.get("x-mcp-session") or "").strip()
+        if sid:
+            return f"mcp:{sid}", ua
+        family = ua.split("/", 1)[0].split(" ", 1)[0].strip().lower()
+        return family or "unknown", ua
+    except Exception:  # noqa: BLE001 — telemetry must not fail a request
+        return "unknown", ""
+
+
+def _record_search(request: Optional[Request], *, tool: str, projects, started: float,
+                   outcome: str, result_count=None, top_score=None,
+                   query: Optional[str] = None) -> None:
+    """Write one telemetry row. NEVER raises: a search must not fail because
+    its record could not be written."""
+    try:
+        import time as _t
+
+        from ragtools.service.app import get_runtime
+
+        client, ua = _search_client(request)
+        record_text = bool(getattr(get_settings(), "usage_record_query_text", False))
+        get_runtime().record_search(
+            tool=tool, client=client, user_agent=ua,
+            projects=[p for p in (projects or []) if p],
+            result_count=result_count, top_score=top_score,
+            latency_ms=int((_t.monotonic() - started) * 1000), outcome=outcome,
+            query=query if record_text else None)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("search telemetry not recorded: %s", e)
+
+
+def _top_score(results) -> Optional[float]:
+    scores = [r.get("score") for r in (results or []) if isinstance(r, dict)
+              and isinstance(r.get("score"), (int, float))]
+    return round(max(scores), 4) if scores else None
+
+
 # --- Watcher state ---
 _watcher_thread = None
 _watcher_lock = threading.Lock()
@@ -436,6 +488,36 @@ def identity():
 
 # --- Search ---
 
+@router.get("/api/scope")
+def scope_for_directory(
+    cwd: str = Query(..., description="An absolute folder path, e.g. an agent's working directory"),
+    request: Request = None,
+):
+    """Which configured project a folder belongs to (#18). Read-only.
+
+    Answers from the LIVE project list, so a project added since a client
+    started is known. ``project`` is set only when exactly one project contains
+    the folder (the deepest one); a folder that merely contains projects comes
+    back ``ambiguous`` with those projects as ``candidates``. Nothing here
+    searches, and nothing here widens: choosing among candidates is the
+    caller's decision.
+
+    A caller that names a restricted client profile (``X-Client-Profile``) is
+    answered from that profile's projects only, so neither ``project`` nor
+    ``candidates`` can name a project it may not read. No header is the owner.
+    """
+    from ragtools.retrieval.scope import resolve_from_cwd
+    from ragtools.service.destructive import request_profile
+
+    projects = list(get_settings().projects)
+    allowed = getattr(request_profile(request), "allowed_projects", None)
+    if allowed is not None:
+        projects = [p for p in projects if p.id in allowed]
+    r = resolve_from_cwd(cwd, projects)
+    return {"cwd": cwd, "project": r.project_id, "reason": r.reason,
+            "candidates": list(r.candidates)}
+
+
 @router.get("/api/search")
 def search(
     query: str = Query(..., description="Search query"),
@@ -448,8 +530,13 @@ def search(
             "precedence over ``project`` when both are given."
         ),
     ),
-    top_k: int = Query(10, description="Max results"),
+    # Bounded, but well above the largest real caller: the OpenClaw HTTP
+    # clients over-fetch up to 120 and must keep working.
+    top_k: int = Query(10, ge=1, le=500, description="Max results"),
     compact: bool = Query(False, description="Token-efficient output for MCP"),
+    snippet_chars: Optional[int] = Query(
+        None, ge=50, le=20000,
+        description="Compact mode: characters of text per result (default 600)"),
     structured: bool = Query(
         False,
         description=(
@@ -458,14 +545,20 @@ def search(
             "the current shape for backward compatibility."
         ),
     ),
+    request: Request = None,
 ):
     """Search the knowledge base — one project or a set of projects.
 
     Fail-closed (S1/A2): an unscoped or empty scope is refused with 422
     ``SCOPE_UNRESOLVED`` rather than silently searching every project.
+    Every call is recorded for usage reporting (#21), refusals included.
     """
+    import time as _t
+
+    started = _t.monotonic()
     owner = get_owner()
     project_ids = _parse_projects(projects)
+    scope = project_ids or ([project] if project else [])
     try:
         result = owner.search_formatted(
             query=query,
@@ -473,9 +566,20 @@ def search(
             project_ids=project_ids,
             top_k=top_k,
             compact=compact,
+            snippet_chars=snippet_chars,
         )
     except ScopeUnresolvedError as e:
+        _record_search(request, tool="search", projects=scope, started=started,
+                       outcome="refused", query=query)
         raise _scope_refusal(e)
+    except Exception:
+        _record_search(request, tool="search", projects=scope, started=started,
+                       outcome="error", query=query)
+        raise
+    count = result.get("count", 0)
+    _record_search(request, tool="search", projects=scope, started=started,
+                   outcome="ok" if count else "empty", result_count=count,
+                   top_score=_top_score(result.get("results")), query=query)
     # The owner.search_formatted already returns {query, count, results, formatted}.
     # For structured mode, re-shape into the documented {context, results, meta}.
     if structured:
@@ -501,7 +605,8 @@ def dev_search_endpoint(
     projects: Optional[list[str]] = Query(
         None, description="Project IDs (union) — repeated and/or comma-separated"
     ),
-    top_k: int = Query(10, description="Max combined results"),
+    top_k: int = Query(10, ge=1, le=500, description="Max combined results"),
+    request: Request = None,
 ):
     """Codebase-first layered retrieval (Project Context Mode).
 
@@ -510,17 +615,33 @@ def dev_search_endpoint(
     > docs), and returns a formatted Project Context block. Fail-closed
     (S1/A2): an unscoped scope is refused with 422 ``SCOPE_UNRESOLVED``.
     """
+    import time as _t
+
+    started = _t.monotonic()
     owner = get_owner()
     project_ids = _parse_projects(projects)
+    scope = project_ids or ([project] if project else [])
     try:
-        return owner.search_project_context(
+        result = owner.search_project_context(
             query=query,
             project_id=project,
             project_ids=project_ids,
             top_k=top_k,
         )
     except ScopeUnresolvedError as e:
+        _record_search(request, tool="dev_search", projects=scope, started=started,
+                       outcome="refused", query=query)
         raise _scope_refusal(e)
+    except Exception:
+        _record_search(request, tool="dev_search", projects=scope, started=started,
+                       outcome="error", query=query)
+        raise
+    results = result.get("results") if isinstance(result, dict) else None
+    count = result.get("count", len(results or [])) if isinstance(result, dict) else 0
+    _record_search(request, tool="dev_search", projects=scope, started=started,
+                   outcome="ok" if count else "empty", result_count=count,
+                   top_score=_top_score(results), query=query)
+    return result
 
 
 @router.get("/api/definitions")
@@ -528,11 +649,35 @@ def definitions_endpoint(
     symbol: str = Query(..., description="Symbol to locate the definition of"),
     project: Optional[str] = Query(None, description="Filter by a single project"),
     top_k: int = Query(25, ge=1, le=100),
+    request: Request = None,
 ):
     """Cross-file code-graph v1: likely definition sites for a symbol (file:line)."""
+    import time as _t
+
+    started = _t.monotonic()
     owner = get_owner()
-    defs = owner.find_definitions(symbol, project_id=project, top_k=top_k)
+    try:
+        defs = owner.find_definitions(symbol, project_id=project, top_k=top_k)
+    except Exception:
+        _record_search(request, tool="definitions", projects=[project], started=started,
+                       outcome="error", query=symbol)
+        raise
+    _record_search(request, tool="definitions", projects=[project], started=started,
+                   outcome="ok" if defs else "empty", result_count=len(defs), query=symbol)
     return {"symbol": symbol, "project": project, "count": len(defs), "definitions": defs}
+
+
+@router.get("/api/usage")
+def usage(days: int = Query(7, ge=1, le=3650, description="How many days back")):
+    """Search usage over the last ``days`` days (#21): totals per client, tool,
+    project and outcome, and latency percentiles. Query text is never returned
+    here; it is stored only when ``usage_record_query_text`` is on."""
+    from ragtools.service.app import get_runtime
+
+    summary = get_runtime().usage_summary(days=days)
+    summary["recording_query_text"] = bool(
+        getattr(get_settings(), "usage_record_query_text", False))
+    return summary
 
 
 @router.get("/api/secret-audit")
@@ -2951,6 +3096,29 @@ def system_health_endpoint():
 
 # --- Shutdown ---
 
+def _request_exit() -> None:
+    """Ask uvicorn to exit the way Ctrl-C does, so lifespan teardown runs.
+
+    NOT ``os.kill`` on Windows. There ``os.kill(pid, SIGINT)`` is
+    ``TerminateProcess`` with exit code 2: an unconditional kill that skips every
+    ``finally``. Until 3.5.3 every "graceful" stop — ``rag service stop``, a tray
+    restart, the installer's pre-upgrade stop — therefore orphaned the managed
+    engine, which the next boot had to reattach to. ``signal.raise_signal``
+    raises it inside this process, where uvicorn's own handler sees it and the
+    engine is stopped (verified: exit 0, "Managed Qdrant shutdown: stopped
+    engine", no engine left; before: exit 2, engine left running).
+    """
+    from ragtools.platform import current_platform
+
+    if current_platform() == "windows":
+        try:
+            signal.raise_signal(signal.SIGINT)
+            return
+        except Exception:  # noqa: BLE001 — never leave the service up
+            logger.exception("in-process SIGINT failed; terminating instead")
+    os.kill(os.getpid(), signal.SIGINT)
+
+
 @router.post("/api/shutdown")
 def shutdown(request: Request = None, confirm: Optional[str] = Query(None)):
     """Graceful shutdown. Stops watcher, then signals uvicorn to exit.
@@ -2986,12 +3154,10 @@ def shutdown(request: Request = None, confirm: Optional[str] = Query(None)):
     event = get_shutdown_event()
     event.set()
 
-    # Send SIGINT to self to trigger uvicorn shutdown
-    # On Windows, os.kill with SIGINT works for the current process
     def _do_shutdown():
         import time
         time.sleep(0.5)  # Let the response return first
-        os.kill(os.getpid(), signal.SIGINT)
+        _request_exit()
 
     threading.Thread(target=_do_shutdown, daemon=True).start()
     return {"status": "shutting_down"}

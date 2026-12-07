@@ -773,6 +773,110 @@ def version():
     console.print(f"ragtools v{__version__}")
 
 
+def _service_usage(days: int):
+    """``/api/usage`` from the running service, or None when it is not up."""
+    try:
+        import httpx
+
+        settings = _get_settings()
+        if not _probe_service(settings):
+            return None
+        r = httpx.get(f"{_service_url(settings)}/api/usage", params={"days": days},
+                      timeout=15.0)
+        return r.json() if r.status_code == 200 else None
+    except Exception:  # noqa: BLE001 — fall back to reading the store
+        return None
+
+
+@app.command()
+def usage(days: int = typer.Option(7, "--days", "-d", help="How many days back")):
+    """Who searched the knowledge base, how often, and with what result (#21)."""
+    summary = _service_usage(days)
+    source = "service"
+    if summary is None:
+        # Service down: read runtime.db directly (WAL allows a concurrent reader).
+        from pathlib import Path as _P
+
+        from ragtools.runtime_store import RuntimeStore
+
+        db = _P(_get_settings().data_dir) / "runtime.db"
+        if not db.exists():
+            console.print("No search telemetry yet (runtime.db does not exist).")
+            raise typer.Exit(0)
+        with RuntimeStore(str(db)) as store:
+            summary = store.usage_summary(days=days)
+        source = str(db)
+
+    console.print(f"[bold]Searches, last {days} day(s):[/bold] {summary['total']}"
+                  f"  [dim](from {source})[/dim]")
+    lat = summary.get("latency_ms") or {}
+    if summary["total"]:
+        console.print(f"latency p50 {lat.get('p50')} ms · p90 {lat.get('p90')} ms · "
+                      f"max {lat.get('max')} ms")
+    import re as _re
+
+    from rich.markup import escape as _escape
+    from rich.table import Table
+    from rich.text import Text
+
+    def escape(value: str) -> str:
+        # Markup-escaped AND free of control characters: an ESC sequence in a
+        # stored project id would otherwise reach the terminal raw.
+        return _escape(_re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", value))
+
+    # Client and project names come from request headers and arguments any
+    # local caller can set: render them as plain text, never as markup.
+    t = Table("client", "searches", "empty", "refused", "errors", "p50 ms")
+    for c in summary.get("by_client", []):
+        t.add_row(Text(_re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", str(c["client"]))),
+                  str(c["count"]), str(c["empty"]),
+                  str(c["refused"]), str(c["errors"]), str(c["p50_ms"]))
+    if summary.get("by_client"):
+        console.print(t)
+    for key, label in (("by_tool", "tool"), ("by_project", "project"),
+                       ("by_outcome", "outcome")):
+        items = summary.get(key) or []
+        if items:
+            console.print(f"{label}: " + ", ".join(
+                f"{escape(str(i[label]))}={i['count']}" for i in items))
+
+
+#: Modules the service imports on its way to "ready". A frozen build that cannot
+#: import one of them dies before it answers anything — which is how every
+#: packaged upgrade leg failed on 2026-12-06 (transformers' `kernels` dependency
+#: shipped without its data file). Importing them is cheap and touches no data.
+SMOKE_IMPORTS = (
+    "sentence_transformers",
+    "transformers.modeling_utils",
+    "qdrant_client",
+    "uvicorn",
+    "ragtools.embedding.encoder",
+    "ragtools.service.app",
+    "ragtools.integration.mcp_server",
+)
+
+
+@app.command(name="smoke-imports", hidden=True)
+def smoke_imports():
+    """Import what the service needs to start; exit 1 on the first failure.
+
+    For the build: run against the FROZEN bundle, it catches a dependency that
+    PyInstaller packaged without its data — in seconds, not in a 50-minute
+    installer leg. Opens no data directory, loads no model, makes no request.
+    """
+    import importlib
+    import traceback
+
+    for name in SMOKE_IMPORTS:
+        try:
+            importlib.import_module(name)
+        except BaseException:  # noqa: BLE001 — report it, whatever it is
+            console.print(f"[red]FAILED[/red] import {name}")
+            console.print(traceback.format_exc())
+            raise typer.Exit(1)
+    console.print(f"imports ok ({len(SMOKE_IMPORTS)} modules)")
+
+
 @app.command()
 def selfcheck(
     expect_version: str = typer.Option(

@@ -247,6 +247,23 @@ def build_default_tasks(owner, *, runtime=None) -> list[Task]:
         if report.candidates or report.deleted:
             logger.info("generation reap: %s", report.describe())
 
+    def _runtime_retention():
+        # Nothing bounded runtime.db before #21: 13,841 events on a live install
+        # and a 4.1 MB WAL beside a 2.4 MB database. Prune old search telemetry
+        # and events, then fold the WAL back in.
+        if runtime is None:
+            return
+        settings = getattr(owner, "settings", None)
+        days = int(getattr(settings, "usage_retention_days", 90) or 90)
+        keep = int(getattr(settings, "events_keep", 20000) or 20000)
+        cap = int(getattr(settings, "searches_keep", 200000) or 200000)
+        searches = runtime.prune_searches(older_than_days=days, keep=cap)
+        events = runtime.prune_events(keep=keep)
+        runtime.checkpoint()
+        if searches or events:
+            logger.info("runtime retention: pruned %d searches (> %d days), %d events "
+                        "(kept %d)", searches, days, events, keep)
+
     def _refresh_frameworks():
         # Framework corpora are not watcher-refreshed: they are keyed by build
         # identity, so a refresh is a deliberate, periodic act rather than a
@@ -272,6 +289,9 @@ def build_default_tasks(owner, *, runtime=None) -> list[Task]:
         Task("generation-reap", DAY, _reap_generations, LOCK_INDEX,
              description="report (and, if enabled, drop) orphaned generation "
                          "collections"),
+        Task("runtime-retention", DAY, _runtime_retention, LOCK_NONE,
+             description="prune old search telemetry and events; checkpoint "
+                         "the runtime.db WAL"),
         Task("framework-refresh", WEEK, _refresh_frameworks, LOCK_INDEX,
              description="re-import declared dependency corpora"),
     ]

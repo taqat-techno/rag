@@ -236,19 +236,26 @@ def run_supervisor(
     if current_platform() == "windows":
         popen_kwargs["creationflags"] = 0x08000000
 
-    # Stream child stdout/stderr into the same service.log the real service
-    # writes to, so all diagnostics stay in one place.
-    log_path = data_dir / "logs" / "service.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
+    # The child's raw stdout/stderr go to service.stdout.log, NOT service.log.
+    # Until 3.5.2 both went to service.log, which made the supervisor and the
+    # child two extra handles on the file the service's handler must rename —
+    # so on Windows it never rotated (#20). See ragtools.service.logfiles.
+    from ragtools.service.logfiles import open_child_output
 
     def _spawn() -> subprocess.Popen:
-        log_fh = open(log_path, "a", encoding="utf-8")
-        return subprocess.Popen(
-            child_command,
-            stdout=log_fh,
-            stderr=log_fh,
-            **popen_kwargs,
-        )
+        # No rotation here: this process's own stdout is usually the same file.
+        log_fh = open_child_output(data_dir, rotate=False)
+        try:
+            return subprocess.Popen(
+                child_command,
+                stdout=log_fh,
+                stderr=log_fh,
+                **popen_kwargs,
+            )
+        finally:
+            # The child holds its own inherited copy. Keeping ours open leaked
+            # one handle per respawn.
+            log_fh.close()
 
     policy = SupervisorPolicy(
         max_failures=max_failures,

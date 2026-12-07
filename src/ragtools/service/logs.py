@@ -24,7 +24,11 @@ _LOG_FILES: Dict[str, str] = {
     "watcher": "service.log",        # watcher logs into the same file under its logger name
     "launcher": "launcher.log",
     "watchdog": "watchdog.log",      # DELL's external watchdog — may not exist yet
-    "supervisor": "service.log",     # supervisor also multiplexes here
+    # Raw stdout/stderr of the supervisor and the service child: tracebacks from
+    # before logging starts, native prints, the supervisor's own lines. Kept out
+    # of service.log so that file has one writer and can rotate (#20).
+    "service-output": "service.stdout.log",
+    "supervisor": "service.stdout.log",
     "tray": "tray-dev.log",          # only present in dev runs
     # The managed engine's own account of itself. Through 3.2.0 this file did
     # not exist: the engine inherited a broken pipe and every line it wrote

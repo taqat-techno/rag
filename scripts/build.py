@@ -103,11 +103,25 @@ def verify_build():
 
     print("Verifying build...")
     result = subprocess.run([str(rag_exe), "version"], capture_output=True, text=True)
-    if result.returncode == 0:
-        print(f"Build verified: {result.stdout.strip()}")
-    else:
-        print(f"WARNING: 'rag version' failed: {result.stderr}")
-        print("The bundle may have issues — test manually.")
+    if result.returncode != 0:
+        # Fatal, not a warning: a bundle that cannot print its version cannot
+        # do anything else either, and a warning here shipped nothing useful.
+        print(f"ERROR: 'rag version' failed: {result.stderr}")
+        sys.exit(1)
+    print(f"Build verified: {result.stdout.strip()}")
+
+    # Import, inside the frozen bundle, everything the service imports on its
+    # way to "ready". A dependency packaged without its data (transformers'
+    # `kernels`, 2026-12-06) otherwise surfaces only as a service that never
+    # answers, 50 minutes into an installer leg.
+    result = subprocess.run([str(rag_exe), "smoke-imports"], capture_output=True,
+                            text=True, timeout=300)
+    if result.returncode != 0:
+        print("ERROR: the frozen bundle cannot import what the service needs:")
+        print(result.stdout[-4000:])
+        print(result.stderr[-4000:])
+        sys.exit(1)
+    print(f"Frozen imports verified: {result.stdout.strip()}")
 
 
 def run_inno_setup():

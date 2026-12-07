@@ -40,6 +40,24 @@ logger = logging.getLogger("ragtools.runtime_store")
 
 SCHEMA_VERSION = 1
 
+#: Caps on caller-supplied telemetry strings (#21): client/profile/session ids
+#: and project ids, the number of projects per row, and query text.
+MAX_FIELD = 100
+MAX_PROJECTS = 20
+MAX_QUERY = 1000
+
+_CONTROL = None
+
+
+def _clean(value, cap: int) -> str:
+    """Caller-supplied text, safe to store and to print: C0/C1 control
+    characters and DEL become '?', then the result is capped."""
+    global _CONTROL
+    if _CONTROL is None:
+        import re
+        _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+    return _CONTROL.sub("?", str(value))[:cap]
+
 #: Job kinds the service knows how to run.
 KIND_INDEX = "index"
 KIND_REINDEX = "reindex"
@@ -82,6 +100,20 @@ class JobState:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _days_ago(days: int) -> str:
+    """Same format as :func:`_now`, so the two compare as strings."""
+    from datetime import timedelta
+    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+
+
+def _pct(values: list, p: int):
+    """Nearest-rank percentile, or None for no values."""
+    if not values:
+        return None
+    s = sorted(values)
+    return s[min(len(s) - 1, max(0, round(p / 100 * len(s) + 0.5) - 1))]
 
 
 @dataclass
@@ -171,6 +203,25 @@ CREATE TABLE IF NOT EXISTS events (
     payload_json TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_events_type ON events(type);
+
+-- One row per search the service answered (#21). ADDITIVE: created on open by
+-- both fresh and existing stores, and user_version stays 1, because a 3.5.2
+-- build refuses a runtime.db newer than v1 and a downgrade must still boot.
+-- `query` is NULL unless usage_record_query_text is on.
+CREATE TABLE IF NOT EXISTS searches (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts            TEXT NOT NULL,
+    tool          TEXT NOT NULL,
+    client        TEXT NOT NULL,
+    user_agent    TEXT NOT NULL DEFAULT '',
+    projects_json TEXT NOT NULL DEFAULT '[]',
+    result_count  INTEGER,
+    top_score     REAL,
+    latency_ms    INTEGER NOT NULL,
+    outcome       TEXT NOT NULL,
+    query         TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_searches_ts ON searches(ts);
 """
 
 
@@ -539,6 +590,111 @@ class RuntimeStore:
             cur = self.conn.execute("DELETE FROM events WHERE id <= ?", (row["id"],))
             self.conn.commit()
             return cur.rowcount
+
+    # -- searches (#21) -------------------------------------------------
+
+    def record_search(self, *, tool: str, client: str, user_agent: str,
+                      projects: Optional[list], result_count: Optional[int],
+                      top_score: Optional[float], latency_ms: int, outcome: str,
+                      query: Optional[str] = None) -> None:
+        """One row per answered search. A no-op once the store is closed.
+
+        Every caller-supplied string is capped: the client comes from request
+        headers any local process can set, and an uncapped value is both a
+        storage-exhaustion lever and something `rag usage` prints.
+        """
+        projects = [_clean(p, MAX_FIELD) for p in list(projects or [])[:MAX_PROJECTS]]
+        with self._lock:
+            if self._closed:
+                return
+            self.conn.execute(
+                "INSERT INTO searches (ts, tool, client, user_agent, projects_json, "
+                "result_count, top_score, latency_ms, outcome, query) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (_now(), _clean(tool, 40), _clean(client or "unknown", MAX_FIELD),
+                 _clean(user_agent or "", 200), json.dumps(projects), result_count,
+                 top_score, int(latency_ms), _clean(outcome, 20),
+                 None if query is None else _clean(query, MAX_QUERY)),
+            )
+            self.conn.commit()
+
+    def usage_summary(self, *, days: int = 7) -> dict:
+        """Counts, outcomes and latency for searches in the last ``days`` days."""
+        since = _days_ago(days)
+        with self._lock:
+            if self._closed:
+                rows = []
+            else:
+                rows = self.conn.execute(
+                    "SELECT tool, client, projects_json, result_count, latency_ms, outcome "
+                    "FROM searches WHERE ts >= ?", (since,)).fetchall()
+        by_client: dict[str, dict] = {}
+        by_tool: dict[str, int] = {}
+        by_project: dict[str, int] = {}
+        by_outcome: dict[str, int] = {}
+        latencies: list[int] = []
+        for r in rows:
+            c = by_client.setdefault(r["client"], {"client": r["client"], "count": 0,
+                                                   "empty": 0, "refused": 0, "errors": 0,
+                                                   "_lat": []})
+            c["count"] += 1
+            c["empty"] += r["outcome"] == "empty"
+            c["refused"] += r["outcome"] == "refused"
+            c["errors"] += r["outcome"] == "error"
+            c["_lat"].append(r["latency_ms"])
+            by_tool[r["tool"]] = by_tool.get(r["tool"], 0) + 1
+            by_outcome[r["outcome"]] = by_outcome.get(r["outcome"], 0) + 1
+            for p in json.loads(r["projects_json"] or "[]"):
+                by_project[p] = by_project.get(p, 0) + 1
+            latencies.append(r["latency_ms"])
+        clients = []
+        for c in sorted(by_client.values(), key=lambda c: -c["count"]):
+            lat = c.pop("_lat")
+            c["p50_ms"], c["p90_ms"] = _pct(lat, 50), _pct(lat, 90)
+            clients.append(c)
+
+        def ranked(d: dict, key: str) -> list:
+            return [{key: k, "count": v} for k, v in sorted(d.items(), key=lambda kv: -kv[1])]
+
+        return {
+            "since": since, "days": days, "total": len(rows),
+            "by_client": clients,
+            "by_tool": ranked(by_tool, "tool"),
+            "by_project": ranked(by_project, "project"),
+            "by_outcome": ranked(by_outcome, "outcome"),
+            "latency_ms": {"p50": _pct(latencies, 50), "p90": _pct(latencies, 90),
+                           "max": max(latencies) if latencies else None},
+        }
+
+    def prune_searches(self, *, older_than_days: int, keep: Optional[int] = None) -> int:
+        """Drop searches older than ``older_than_days`` and, if ``keep`` is
+        given, all but the newest ``keep`` rows. Age alone does not bound the
+        table: a flood of calls inside the window would. Returns rows removed."""
+        with self._lock:
+            if self._closed:
+                return 0
+            removed = self.conn.execute("DELETE FROM searches WHERE ts < ?",
+                                        (_days_ago(older_than_days),)).rowcount
+            if keep is not None:
+                row = self.conn.execute(
+                    "SELECT id FROM searches ORDER BY id DESC LIMIT 1 OFFSET ?",
+                    (int(keep),)).fetchone()
+                if row:
+                    removed += self.conn.execute(
+                        "DELETE FROM searches WHERE id <= ?", (row["id"],)).rowcount
+            self.conn.commit()
+            return removed
+
+    def checkpoint(self) -> None:
+        """Fold the WAL back into the database and truncate it.
+
+        Nothing did this before #21; a live install carried a 4.1 MB
+        ``runtime.db-wal`` beside a 2.4 MB database.
+        """
+        with self._lock:
+            if self._closed:
+                return
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     # -- mapping --------------------------------------------------------
 

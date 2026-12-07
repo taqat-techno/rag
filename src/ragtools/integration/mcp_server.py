@@ -35,6 +35,17 @@ Two module-level mode names exist and map to each other:
   "direct"           "degraded"            service is down; only core search
                                            works (direct Qdrant). Ops tools
                                            that need live state refuse.
+                                           Embedded backend only.
+  "service_down"     "degraded"            service is down and the backend
+                                           (managed/external) is reachable
+                                           only through it. No model loaded;
+                                           re-probed on later calls.
+  "pending"          "degraded"            just started; resolved on the first
+                                           tool call (#17).
+
+Startup does no network I/O and loads no model, so the handshake is answered
+immediately whatever the service is doing; ``_resolve_mode()`` decides the mode
+on the first tool call.
 
 The two names exist because retrieval (core tools) has a well-defined
 fallback (``direct`` mode — load encoder + open Qdrant per request), but
@@ -59,6 +70,7 @@ Safety boundaries (release-critical)
 from __future__ import annotations
 
 import logging
+import threading
 import os
 import sys
 from typing import Any, Optional
@@ -128,91 +140,44 @@ mcp_app = FastMCP("ragtools")
 # ---------------------------------------------------------------------------
 
 
+#: Modes from which a tool call (re)resolves the mode. ``pending`` is the state
+#: right after startup; ``service_down`` is "the backend needs the service and
+#: it did not answer", which is worth asking again. Any other mode — including
+#: one a caller or a test set directly — is left exactly as it is.
+_RESOLVABLE_MODES = frozenset({"pending", "service_down"})
+#: Seconds between probes while the service is down, so a burst of calls does
+#: not pay one probe each.
+_REPROBE_INTERVAL = 2.0
+#: One probe, bounded. A healthy service answers /health in milliseconds.
+_PROBE_TIMEOUT = 1.0
+#: Backends whose store this process cannot open itself.
+_SERVICE_ONLY_BACKENDS = frozenset({"managed", "external"})
+_last_probe: float = 0.0
+_resolve_lock = threading.Lock()
+
+
 def _initialize() -> None:
-    """Probe the local service, lock in a mode, and register tools.
+    """Load settings, build the ops state and register tools. Nothing slow.
+
+    This runs BEFORE the stdio server answers the client's handshake, so it does
+    no network I/O and loads no model (#17). Until 3.5.2 it probed the service
+    twice with 2 s timeouts and a 2 s sleep, then built the embedding model when
+    both probes failed — long enough for a client's 30 s connect timeout to
+    expire, after which the session had no knowledge-base tools at all. The mode
+    is now decided on the first tool call by :func:`_resolve_mode`.
 
     Core tools are always registered. Ops tools are registered per the
     ``mcp_tools`` access dict in settings (default: all enabled).
     """
-    global _mode, _http_client, _settings, _encoder, _init_error, _ops_state, _session_id
+    global _mode, _settings, _init_error, _ops_state, _session_id, _last_probe
 
     _settings = Settings()
+    _mode = "pending"
+    _init_error = None
+    _last_probe = 0.0
 
-    # --- Try proxy mode (service probe) ---
-    import httpx
-    import time
-
-    url = f"http://{_settings.service_host}:{_settings.service_port}/health"
-    for attempt in range(2):
-        try:
-            r = httpx.get(url, timeout=2.0)
-            if r.status_code == 200:
-                _mode = "proxy"
-                # Share the session id between the core tools and the ops
-                # tools so audit-log entries from both carry the same id.
-                from ragtools.integration.mcp_common import _new_session_id, proxy_headers
-                _session_id = _new_session_id() if _session_id is None else _session_id
-                _http_client = httpx.Client(
-                    base_url=f"http://{_settings.service_host}:{_settings.service_port}",
-                    timeout=httpx.Timeout(5.0, read=120.0),
-                    # Carries the client-profile id when one is configured, so
-                    # the service re-checks authorization for itself rather than
-                    # trusting that this process already did.
-                    headers=proxy_headers(_session_id),
-                )
-                _init_error = None
-                logger.info("MCP initialized in PROXY mode (service at %s:%d)",
-                            _settings.service_host, _settings.service_port)
-                break
-        except Exception as e:
-            logger.debug("Service probe %d failed: %s", attempt + 1, e)
-        if attempt == 0:
-            time.sleep(2)
-
-    if _mode != "proxy":
-        _mode = "direct"
-        logger.info("MCP initializing in DIRECT mode (service unavailable)")
-
-        try:
-            from pathlib import Path
-            from ragtools.embedding.encoder import Encoder
-
-            _encoder = Encoder(_settings.embedding_model)
-
-            qdrant_path = Path(_settings.qdrant_path)
-            if not qdrant_path.exists():
-                _init_error = (
-                    "Knowledge base not initialized. "
-                    "Run `rag index <path>` to index your Markdown files first."
-                )
-            else:
-                client = _settings.get_qdrant_client()
-                try:
-                    present = {c.name for c in client.get_collections().collections}
-                    # Under the per-project model there is no single collection
-                    # to look for: readiness means at least one of the routed
-                    # collections exists. Checking only `collection_name` would
-                    # report a fully indexed per-project install as "not found".
-                    from ragtools.collection_router import build_router
-                    router, _reg, _fw = build_router(_settings)
-                    expected = router.all_collections()
-                    if expected and not (present & set(expected)):
-                        missing = ", ".join(expected[:3]) + ("…" if len(expected) > 3 else "")
-                        _init_error = (
-                            f"No indexed collection found (expected {missing}). "
-                            "Run `rag index <path>` to create the index."
-                        )
-                finally:
-                    del client
-        except Exception as e:
-            _init_error = f"Failed to initialize RAG server: {e}"
-            logger.exception("Direct mode initialization failed")
-
-    # --- Shared ops state (even in direct mode; some ops tools work from
-    #     filesystem, others refuse cleanly). ---
     _ops_state = McpState(_settings)
-    _ops_state.mode = _mode if _mode == "proxy" else "degraded"
-    _ops_state.http = _http_client
+    _ops_state.mode = "degraded"
     # Share the session id so both core and ops tools produce identical
     # ``mcp:<id>`` source tags in the activity log.
     if _session_id is None:
@@ -222,6 +187,151 @@ def _initialize() -> None:
 
     # --- Register the optional tools the user has granted access to ---
     _register_ops_tools()
+
+
+def _resolve_mode() -> None:
+    """Decide proxy / direct / service_down, on demand (#17).
+
+    Called at the top of every tool. A no-op unless the mode is ``pending`` or
+    ``service_down``, so a mode set by a caller is never overridden and a proxy
+    session pays nothing. While the service is down it re-probes at most every
+    :data:`_REPROBE_INTERVAL` seconds, so a service started after the client
+    connected is picked up on the next call without restarting the session.
+    """
+    global _mode, _last_probe
+    if _mode not in _RESOLVABLE_MODES:
+        return
+    with _resolve_lock:
+        if _mode not in _RESOLVABLE_MODES:
+            return
+        import time
+        now = time.monotonic()
+        if _mode == "service_down" and now - _last_probe < _REPROBE_INTERVAL:
+            return
+        _last_probe = now
+        if _probe_service():
+            _enter_proxy_mode()
+            return
+        backend = (getattr(_settings, "storage_backend", "embedded") or "embedded").strip().lower()
+        if backend in _SERVICE_ONLY_BACKENDS:
+            _enter_service_down(backend)
+        else:
+            _enter_direct_mode()
+
+
+def _probe_service() -> bool:
+    import httpx
+    url = f"http://{_settings.service_host}:{_settings.service_port}/health"
+    try:
+        return httpx.get(url, timeout=_PROBE_TIMEOUT).status_code == 200
+    except Exception as e:  # noqa: BLE001 — any failure means "not reachable now"
+        logger.debug("Service probe failed: %s", e)
+        return False
+
+
+def _enter_proxy_mode() -> None:
+    global _mode, _http_client, _init_error, _session_id
+    import httpx
+    from ragtools.integration.mcp_common import _new_session_id, proxy_headers
+    _session_id = _new_session_id() if _session_id is None else _session_id
+    _http_client = httpx.Client(
+        base_url=f"http://{_settings.service_host}:{_settings.service_port}",
+        timeout=httpx.Timeout(5.0, read=120.0),
+        # Carries the client-profile id when one is configured, so the service
+        # re-checks authorization for itself rather than trusting that this
+        # process already did.
+        headers=proxy_headers(_session_id),
+    )
+    _init_error = None
+    _mode = "proxy"
+    if _ops_state is not None:
+        _ops_state.mode = "proxy"
+        _ops_state.http = _http_client
+        _ops_state.init_error = None
+    logger.info("MCP in PROXY mode (service at %s:%d)",
+                _settings.service_host, _settings.service_port)
+
+
+def _enter_service_down(backend: str) -> None:
+    """The store is reachable only through the service, and it is not up.
+
+    No model is loaded: there is nothing it could search. Through 3.5.2 this
+    case fell into direct mode, built the encoder, failed a path check that a
+    server-backed install can never pass, and told the user to run
+    ``rag index`` — the wrong remedy for a stopped service.
+    """
+    global _mode, _init_error
+    _mode = "service_down"
+    _init_error = (
+        f"The RAG service is not running at {_settings.service_host}:"
+        f"{_settings.service_port}. This install uses the '{backend}' storage "
+        "engine, which is reachable only through the service. Start it with "
+        "`rag service start` (or open RAG Tools), then retry — this session "
+        "picks it up without a restart."
+    )
+    if _ops_state is not None:
+        _ops_state.mode = "degraded"
+        _ops_state.init_error = _init_error
+    logger.info("MCP: service down; backend %r needs it", backend)
+
+
+def _enter_direct_mode() -> None:
+    """Embedded backend and no service: open the store from this process."""
+    global _mode, _encoder, _init_error
+    _mode = "direct"
+    logger.info("MCP in DIRECT mode (service unavailable, embedded store)")
+    try:
+        from pathlib import Path
+        from ragtools.embedding.encoder import Encoder
+
+        _encoder = Encoder(_settings.embedding_model)
+
+        qdrant_path = Path(_settings.qdrant_path)
+        if not qdrant_path.exists():
+            _init_error = (
+                "Knowledge base not initialized. "
+                "Run `rag index <path>` to index your Markdown files first."
+            )
+        else:
+            client = _settings.get_qdrant_client()
+            try:
+                present = {c.name for c in client.get_collections().collections}
+                # Under the per-project model there is no single collection
+                # to look for: readiness means at least one of the routed
+                # collections exists. Checking only `collection_name` would
+                # report a fully indexed per-project install as "not found".
+                from ragtools.collection_router import build_router
+                router, _reg, _fw = build_router(_settings)
+                expected = router.all_collections()
+                if expected and not (present & set(expected)):
+                    missing = ", ".join(expected[:3]) + ("…" if len(expected) > 3 else "")
+                    _init_error = (
+                        f"No indexed collection found (expected {missing}). "
+                        "Run `rag index <path>` to create the index."
+                    )
+            finally:
+                del client
+    except Exception as e:
+        _init_error = f"Failed to initialize RAG server: {e}"
+        logger.exception("Direct mode initialization failed")
+    if _ops_state is not None:
+        _ops_state.mode = "degraded"
+
+
+def _resolving(fn):
+    """Wrap an optional tool so its first call resolves the mode.
+
+    ``functools.wraps`` keeps ``__wrapped__``, and FastMCP builds the tool
+    schema from ``inspect.signature``, which follows it — so the advertised
+    parameters are exactly the undecorated function's.
+    """
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        _resolve_mode()
+        return fn(*args, **kwargs)
+    return wrapper
 
 
 def _register_ops_tools() -> None:
@@ -275,7 +385,7 @@ def _register_ops_tools() -> None:
     registered = []
     for name, fn in tools:
         if access.get(name, True):
-            mcp_app.add_tool(fn, name=name)
+            mcp_app.add_tool(_resolving(fn), name=name)
             registered.append(name)
     logger.info("MCP registered %d/%d optional tools: %s",
                 len(registered), len(tools), ", ".join(registered) or "(none)")
@@ -301,12 +411,14 @@ def _check_ready() -> Optional[str]:
 
 
 @mcp_app.tool()
+@_resolving
 def search_knowledge_base(
     query: str,
     project: str | None = None,
     projects: list[str] | None = None,
     top_k: int = 10,
     structured: bool = False,
+    snippet_chars: int = 600,
 ) -> str | dict:
     """Search the local knowledge base (code + docs) for information relevant to a query.
 
@@ -319,10 +431,13 @@ def search_knowledge_base(
     ``search_project_context``, which searches the codebase first and returns a
     Relevant Files / Existing Implementation breakdown grounded in the repo.
 
-    Scope:
-      - Pass neither ``project`` nor ``projects`` → search ALL indexed content.
+    Scope (every search is scoped; nothing ever searches all projects):
       - Pass ``project="foo"`` → search only project ``foo``.
       - Pass ``projects=["a","b","c"]`` → search the union of those projects.
+      - Pass neither → the project you are working in, resolved from the
+        session's project folder; the result's first line names it. If that
+        folder is not inside exactly one indexed project, the call is refused
+        with the candidate project ids — retry with ``project=``.
 
     Output shape:
       - ``structured=False`` (default) → returns a formatted string suitable
@@ -346,6 +461,8 @@ def search_knowledge_base(
                   precedence over ``project`` when both are given.
         top_k:    Maximum number of results to return (default 10).
         structured: When True, returns a structured dict instead of a string.
+        snippet_chars: Characters of text shown per result in the text output
+                  (50-20000, default 600). Raise it to read a section in full.
     """
     if not query or not query.strip():
         if structured:
@@ -356,12 +473,22 @@ def search_knowledge_base(
             }
         return "[RAG ERROR] Query cannot be empty."
 
+    note = None
+    if project is None and projects is None:
+        project, note, error = _implicit_scope(query, structured)
+        if error is not None:
+            return error
     if _mode == "proxy":
-        return _proxy_search(query.strip(), project, projects, top_k, structured)
-    return _direct_search(query.strip(), project, projects, top_k, structured)
+        result = _proxy_search(query.strip(), project, projects, top_k, structured,
+                               snippet_chars)
+    else:
+        result = _direct_search(query.strip(), project, projects, top_k, structured,
+                                snippet_chars)
+    return _with_scope_note(result, note, project)
 
 
 @mcp_app.tool()
+@_resolving
 def search_project_context(
     query: str,
     project: str | None = None,
@@ -394,18 +521,29 @@ def search_project_context(
 
     Args:
         query:    The development request, in natural language.
-        project:  Optional single project ID to scope the search.
+        project:  Single project ID to scope the search. Omit it (and
+                  ``projects``) to use the project you are working in; the
+                  result's first line names it, and a folder that is not inside
+                  exactly one project is refused with candidates.
         projects: Optional list of project IDs (union search).
         top_k:    Max combined results to return (default 10).
     """
     if not query or not query.strip():
         return "[RAG ERROR] Query cannot be empty."
+    note = None
+    if project is None and projects is None:
+        project, note, error = _implicit_scope(query, False)
+        if error is not None:
+            return error
     if _mode == "proxy":
-        return _proxy_dev_search(query.strip(), project, projects, top_k)
-    return _direct_dev_search(query.strip(), project, projects, top_k)
+        result = _proxy_dev_search(query.strip(), project, projects, top_k)
+    else:
+        result = _direct_dev_search(query.strip(), project, projects, top_k)
+    return _with_scope_note(result, note, project)
 
 
 @mcp_app.tool()
+@_resolving
 def find_definition(symbol: str, project: str | None = None, top_k: int = 25) -> str:
     """Find where a symbol is likely DEFINED — file:line leads (cross-file code graph).
 
@@ -434,6 +572,7 @@ def find_definition(symbol: str, project: str | None = None, top_k: int = 25) ->
 
 
 @mcp_app.tool()
+@_resolving
 def secret_audit(project: str | None = None) -> str:
     """Audit the indexed content for secret material — file:line + rule names,
     NEVER the value.
@@ -450,6 +589,7 @@ def secret_audit(project: str | None = None) -> str:
 
 
 @mcp_app.tool()
+@_resolving
 def list_projects() -> str:
     """List all indexed projects in the knowledge base.
 
@@ -462,6 +602,7 @@ def list_projects() -> str:
 
 
 @mcp_app.tool()
+@_resolving
 def index_status() -> str:
     """Quick "is the knowledge base ready?" check.
 
@@ -1333,9 +1474,12 @@ def _proxy_search(
     projects: list[str] | None,
     top_k: int,
     structured: bool = False,
+    snippet_chars: int = 600,
 ) -> str | dict:
     try:
         params = {"query": query, "top_k": top_k, "compact": True}
+        if snippet_chars != 600:
+            params["snippet_chars"] = snippet_chars
         if projects:
             params["projects"] = ",".join(p for p in projects if p)
         elif project:
@@ -1653,6 +1797,102 @@ def _authorized_scope(project, projects, structured: bool, query: str):
         return None, _envelope(str(e), _errcodes.UNAUTHORIZED, structured, query)
 
 
+def _working_directory() -> tuple[Optional[str], str]:
+    """``(folder, where_it_came_from)`` for the session this server serves.
+
+    ``CLAUDE_PROJECT_DIR`` first: Claude Code documents that it sets it in a
+    spawned MCP server's environment to the project root. The process working
+    directory is the fallback — its value for a stdio server is not documented,
+    so the answer always says which one was used.
+    """
+    d = os.environ.get("CLAUDE_PROJECT_DIR")
+    if d and d.strip():
+        return d.strip(), "CLAUDE_PROJECT_DIR"
+    try:
+        return os.getcwd(), "the working directory"
+    except OSError:
+        return None, "the working directory"
+
+
+def _implicit_scope(query: str, structured: bool):
+    """``(project, note, error)`` for a search that named no project (#18).
+
+    Through 3.5.2 such a call was refused with a bare ``SCOPE_UNRESOLVED`` and
+    agents gave up. Now the project the session is working in is used — exactly
+    one, or none:
+
+    * resolved → ``(project, note, None)``; the note names the project and how
+      it was found, and is prepended to the result;
+    * not resolved → ``(None, None, error)``; the error lists the candidate
+      projects and how to retry. Nothing is searched.
+
+    Owner only. A restricted client profile returns ``(None, None, None)`` and
+    keeps its existing behaviour (narrowing to its own projects), so this can
+    never widen what a restricted client reads. In proxy mode the LIVE project
+    list answers (``/api/scope``); the local settings are the fallback.
+    """
+    try:
+        profile = _active_profile()
+    except Exception:  # noqa: BLE001 — the existing path reports profile errors
+        return None, None, None
+    if getattr(profile, "allowed_projects", None) is not None:
+        return None, None, None
+    # A store that cannot answer at all is the more useful message: asking for
+    # a project first would only cost the agent a turn before the same failure.
+    if _mode != "proxy" and _check_ready():
+        return None, None, None
+
+    cwd, source = _working_directory()
+    resolved = None
+    if _mode == "proxy" and _http_client is not None and cwd:
+        try:
+            r = _http_client.get("/api/scope", params={"cwd": cwd})
+            if r.status_code == 200:
+                body = r.json()
+                resolved = (body.get("project"), tuple(body.get("candidates") or ()))
+        except Exception as e:  # noqa: BLE001 — fall back to local settings
+            logger.debug("scope lookup failed, using local settings: %s", e)
+    if resolved is None:
+        from ragtools.retrieval.scope import resolve_from_cwd
+        r2 = resolve_from_cwd(cwd, list(getattr(_settings, "projects", None) or []))
+        resolved = (r2.project_id, r2.candidates)
+    project, candidates = resolved
+
+    if project:
+        note = (f"[RAG scope: project={project} — resolved from {source} ({cwd}). "
+                f"Pass project=\"<id>\" to search another project.]")
+        return project, note, None
+
+    where = f"{source} ({cwd})" if cwd else "no working directory is known, and it"
+    if candidates:
+        hint = (f"That folder contains these projects: {', '.join(candidates)}. "
+                "Retry with project=\"<one of them>\", or projects=[...] for several.")
+    else:
+        hint = ("It is not inside any indexed project. Call list_projects() and "
+                "retry with project=\"<id>\".")
+    message = (f"No project was given, and {where} does not identify exactly one "
+               f"indexed project. {hint} Searches are never run across every "
+               "project implicitly.")
+    error = _envelope(message, _errcodes.SCOPE_UNRESOLVED, structured, query)
+    if structured:
+        error["meta"]["candidates"] = list(candidates)
+    return None, None, error
+
+
+def _with_scope_note(result, note: Optional[str], project: Optional[str]):
+    """Say, in the result itself, which project an implicit scope chose."""
+    if not note:
+        return result
+    if isinstance(result, dict):
+        result = dict(result)
+        meta = dict(result.get("meta") or {})
+        meta["scope"] = {"project": project, "source": "implicit", "note": note}
+        result["meta"] = meta
+        result["context"] = f"{note}\n\n{result.get('context', '')}"
+        return result
+    return f"{note}\n\n{result}"
+
+
 def _migration_error(structured: bool, query: str):
     """Refuse to answer from a half-built index, in DIRECT mode too.
 
@@ -1681,6 +1921,7 @@ def _direct_search(
     projects: list[str] | None,
     top_k: int,
     structured: bool = False,
+    snippet_chars: int = 600,
 ) -> str | dict:
     error = _check_ready()
     if error:
@@ -1740,7 +1981,7 @@ def _direct_search(
                                                 project_ids=projects),
             collection_scoped=router.is_per_project,
         )
-        context = format_context_compact(results, query)
+        context = format_context_compact(results, query, snippet_chars=snippet_chars)
         if structured:
             return {
                 "context": context,

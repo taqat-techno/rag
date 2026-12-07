@@ -248,6 +248,28 @@ _FULL_SUITE = Suite(
                 "be refused even there"),
         ),
         ApprovedSkip(
+            nodeid="tests/test_scope_from_cwd.py::test_case_and_separator_differences_do_not_matter",
+            reasons=("case-insensitive paths are a Windows property",),
+            justification=(
+                "the test asserts that C:\\WS\\ALPHA and c:/ws/alpha are one "
+                "folder; on Linux and macOS (case-sensitive by default) they "
+                "are two, and resolving them as one would be the bug"),
+        ),
+        ApprovedSkip(
+            nodeid="tests/test_log_rotation.py::test_blocked_rollover_keeps_logging_without_a_traceback",
+            reasons=("the rename-while-open failure is Windows behaviour",),
+            justification=(
+                "POSIX renames a file another process holds open without error, "
+                "so the blocked rollover this guards cannot be produced there"),
+        ),
+        ApprovedSkip(
+            nodeid="tests/test_log_rotation.py::test_the_stock_handler_is_what_amplified",
+            reasons=("the rename-while-open failure is Windows behaviour",),
+            justification=(
+                "negative control for the test above: the stdlib handler only "
+                "fails to rotate where a held file cannot be renamed"),
+        ),
+        ApprovedSkip(
             nodeid="tests/test_scanner_resilience.py::test_a_broken_junction_does_not_stop_the_scan",
             reasons=("junctions are Windows-only",),
             justification="NTFS junctions do not exist off Windows",
