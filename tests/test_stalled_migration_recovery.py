@@ -1,6 +1,6 @@
 """Recovery from the exact state v3.2.0 left an installed machine in.
 
-The fixture is not invented. It is LAKOSHA-TAQAT on 2026-07-29, reconstructed
+The fixture is not invented. It is one installed machine on 2026-07-29, reconstructed
 from `/health` and the on-disk artifacts:
 
 * config already at schema v3, `managed` + `per_project`;

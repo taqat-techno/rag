@@ -288,7 +288,7 @@ def main():
 #: Which subsystem a failure belongs to, keyed by the module that raised it.
 #: A crash banner that says "encoder" sends someone to the model; one that says
 #: `SystemExit: 3` sends them to the storage engine, which is where the last
-#: three hours of the `LAKOSHA-TAQAT` investigation went.
+#: three hours of the v3.3.0 investigation went.
 _SUBSYSTEM_BY_MODULE = (
     ("ragtools.embedding", "encoder"),
     ("sentence_transformers", "encoder"),
