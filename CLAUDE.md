@@ -154,7 +154,7 @@ Full decisions in `docs/decisions.md`. Key constraints:
 - **MCP proxy mode** — MCP server probes service at startup. If available, becomes a thin HTTP proxy (instant startup). Otherwise falls back to direct mode (current 5-10s startup).
 - **Config resolution** — `RAG_CONFIG_PATH` env > `%LOCALAPPDATA%\RAGTools\config.toml` > `./ragtools.toml`. Env vars always override config file. TOML format.
 - **Data directory** — dev: `./data/` (current). Installed: `%LOCALAPPDATA%\RAGTools\`. Detected automatically.
-- **Service port** — `127.0.0.1:21420`, localhost-only, no auth.
+- **Service port** — `127.0.0.1:21420`, localhost-only, no auth. A request whose `Host` is not a loopback name, or a write carrying a foreign `Origin`, is refused before any route runs (`service/hostcheck.py`); `allowed_hosts` adds names. The routes and fields external clients read are a contract: `tests/test_http_contract_v1.py`, additive-only within major version 3.
 - **Logging** — service mode: `SafeRotatingFileHandler` (`service/logfiles.py`) at `{data_dir}/data/logs/service.log` (alongside Qdrant under `data/`; packaged: `%LOCALAPPDATA%\RAGTools\data\logs\service.log`), 10MB, 3 backups. **One writer only**: the supervisor's and the service child's raw stdout/stderr go to `service.stdout.log`, rotated at start. The engine's `qdrant.log` rotates only at engine start (5 backups) and drops actix's per-request access log via its `log_level` filter.
 - **Startup** — Task Scheduler (Phase 5), not Startup Folder or Windows Service.
 

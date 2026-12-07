@@ -17,9 +17,10 @@ _Nothing yet._
 
 A patch release: MCP sessions start fast and stay connected when the service is
 down, unscoped searches use the project the session is working in, log files
-rotate on Windows, and searches are counted. `runtime.db` gains a `searches`
-table (added in place; `user_version` stays 1, so 3.5.2 still opens it after a
-downgrade). No config, state-database or Qdrant format change.
+rotate on Windows, searches are counted, the watcher recovers from its own
+failures, and the HTTP API refuses requests a web page could forge. `runtime.db`
+gains a `searches` table (added in place; `user_version` stays 1, so 3.5.2 still
+opens it after a downgrade). No config, state-database or Qdrant format change.
 
 ### Fixed
 
@@ -48,6 +49,18 @@ downgrade). No config, state-database or Qdrant format change.
 - **`rag service stop` no longer orphans the engine on Windows.**
   `os.kill(pid, SIGINT)` is `TerminateProcess` there; the service now raises
   SIGINT in-process so shutdown runs.
+- **The watcher restarts after a failure inside its loop** (#25). The failure
+  was caught and the watcher returned as if stopped on purpose, so the retry,
+  the backoff and the "gave up" banner never ran: it stopped for good behind
+  one log line.
+- **A file that vanishes mid-run is skipped, not an error** (#25). One file
+  deleted between the scan and the read aborted the whole incremental run with
+  `Indexing error ... No such file or directory`.
+- **Intermittent `timed out` during indexing** (#25). The engine client
+  inherited a 5 s request limit, and deleting a file's old vectors from a large
+  collection took 8.6 s and 11.4 s in the engine log — it finished after the
+  client had given up. The limit is now 60 s and deletes are retried like
+  upserts.
 - **Text search output prints each path once** (#22) — `rag/docs/x.md`, not
   `rag/rag/docs/x.md` — labels each compact result with its score and
   confidence, and no longer merges different sections of one document. The
@@ -61,6 +74,18 @@ downgrade). No config, state-database or Qdrant format change.
   text is **off** by default (`usage_record_query_text`). Read it with
   `GET /api/usage` or `rag usage`. Retention: 90 days and 200,000 rows by
   default, pruned by a maintenance task.
+- **Host and Origin checks on the HTTP API** (#24). A request whose `Host` is
+  not a loopback name is refused (`403 HOST_NOT_ALLOWED`), and a write carrying
+  another site's `Origin` is refused (`403 ORIGIN_NOT_ALLOWED`). This closes
+  DNS-rebinding and cross-site-POST access from a web page in the user's
+  browser. Clients that call `127.0.0.1` or `localhost` and send no `Origin`
+  are unaffected. New setting `allowed_hosts` for any other name. This is not
+  authentication: any local process can still call the API.
+- **A published v1 HTTP contract** (#23): the routes and fields external
+  clients read are listed in the HTTP API reference, additive-only within
+  major version 3, and pinned by `tests/test_http_contract_v1.py`.
+- **Per-phase start-up timing** (#26): one `Startup timing: ...` line in
+  `service.log` once the service is ready, measured from process creation.
 - **`snippet_chars`** on `/api/search` (50–20,000, default 600) and on the MCP
   `search_knowledge_base` tool.
 
