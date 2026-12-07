@@ -207,6 +207,12 @@ def main():
                         help="Indicates launch from Task Scheduler (enables browser-open if configured)")
     args = parser.parse_args()
 
+    # Per-phase cold-start timing (#26). "interpreter" is everything before
+    # this line: the frozen bootloader, Python start-up and this module's
+    # own imports.
+    from ragtools.service import startup_timing
+    startup_timing.mark("interpreter")
+
     # Set model cache path for frozen (PyInstaller) executables
     import sys as _sys
     if getattr(_sys, "frozen", False):
@@ -236,6 +242,7 @@ def main():
     mode = "installed" if is_packaged() else "dev (source)"
     logger.info("Starting uvicorn on %s:%d (PID %d) [mode=%s]", host, port, os.getpid(), mode)
     logger.info("Data directory: %s", Path(settings.data_dir).resolve())
+    startup_timing.mark("config")
 
     try:
         import uvicorn
@@ -243,6 +250,9 @@ def main():
         from ragtools.service.app import create_app
 
         app = create_app()
+        # The heavy imports (FastAPI, the Qdrant client, the model stack)
+        # happen in the three lines above.
+        startup_timing.mark("imports")
 
         # Record the ACTUAL launched bind so GET /identity reports the real
         # port (§27.1) — the route's fallback only knows the configured value,
@@ -288,7 +298,7 @@ def main():
 #: Which subsystem a failure belongs to, keyed by the module that raised it.
 #: A crash banner that says "encoder" sends someone to the model; one that says
 #: `SystemExit: 3` sends them to the storage engine, which is where the last
-#: three hours of the `LAKOSHA-TAQAT` investigation went.
+#: three hours of the v3.3.0 investigation went.
 _SUBSYSTEM_BY_MODULE = (
     ("ragtools.embedding", "encoder"),
     ("sentence_transformers", "encoder"),

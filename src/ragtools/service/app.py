@@ -463,6 +463,10 @@ def _start_service() -> None:
     from ragtools.bootstrap import ensure_config_current_once
     _bootstrap = ensure_config_current_once()
 
+    from ragtools.service import startup_timing
+    # Since "imports": uvicorn building its server and reaching the lifespan.
+    startup_timing.mark("server_start")
+
     _settings = Settings()
     logger.info("Starting RAGTools service on %s:%d", _settings.service_host, _settings.service_port)
     logger.info("Config: %s", _bootstrap.describe())
@@ -525,9 +529,12 @@ def _start_service() -> None:
         except Exception:
             pass
 
+    startup_timing.mark("engine")
+
     # This takes 5-10 seconds (encoder loading)
     logger.info("Loading encoder model: %s", _settings.embedding_model)
     _owner = QdrantOwner(_settings)
+    startup_timing.mark("model_and_store")
     # Stop indexing the moment storage goes away, rather than one refused write
     # at a time. Checked at progress boundaries, so it costs nothing when the
     # engine is healthy and loses at most one committed window when it is not.
@@ -559,12 +566,16 @@ def _start_service() -> None:
         logger.info("Watcher autostart: %s", result.get("status"))
     except Exception:
         logger.exception("Watcher autostart call failed (non-fatal)")
+    startup_timing.mark("runtime_and_watcher")
 
     try:
         start_maintenance(_owner, runtime=_runtime)
         logger.info("Maintenance scheduler started")
     except Exception:
         logger.exception("maintenance scheduler failed to start (non-fatal)")
+
+    startup_timing.mark("maintenance")
+    startup_timing.log()
 
 
 def _stop_service() -> None:
@@ -692,6 +703,13 @@ def create_app() -> FastAPI:
         install_domain_handlers(app)
     except Exception:  # noqa: BLE001 — never let error mapping stop the app
         logger.exception("could not install domain error handlers")
+
+    # Refuse a request addressed to a non-loopback Host, and a write carrying
+    # another site's Origin. NOT wrapped in a try: a service that silently
+    # came up without this check would be the failure worth preventing.
+    from ragtools.service.hostcheck import install_host_checks
+
+    install_host_checks(app)
 
     from ragtools.service.routes import router
     app.include_router(router)

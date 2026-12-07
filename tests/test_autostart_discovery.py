@@ -35,7 +35,7 @@ from ragtools.platform.windows import WindowsAdapter, _task_target
 #: Real output of `schtasks /query /tn "\RAGTools\Service" /fo LIST /v`.
 VERBOSE = """
 Folder: \\RAGTools
-HostName:                             LAKOSHA-HOME
+HostName:                             HOST-A
 TaskName:                             \\RAGTools\\Service
 Next Run Time:                        N/A
 Status:                               Ready
@@ -43,7 +43,7 @@ Logon Mode:                           Interactive only
 Last Run Time:                        11/30/1999 12:00:00 AM
 Last Result:                          267011
 Author:                               N/A
-Task To Run:                          C:\\Users\\ahmed\\AppData\\Local\\Programs\\RAGTools\\ragw.exe service run --host 127.0.0.1 --port 21420 --profile installed
+Task To Run:                          C:\\Users\\user\\AppData\\Local\\Programs\\RAGTools\\ragw.exe service run --host 127.0.0.1 --port 21420 --profile installed
 Start In:                             N/A
 Comment:                              RAG Tools - local knowledge-base service
 Scheduled Task State:                 Enabled
@@ -82,7 +82,7 @@ def test_the_registered_command_is_read_from_verbose_output():
     target = _task_target(VERBOSE)
 
     assert target.startswith(
-        "C:\\Users\\ahmed\\AppData\\Local\\Programs\\RAGTools\\ragw.exe")
+        "C:\\Users\\user\\AppData\\Local\\Programs\\RAGTools\\ragw.exe")
     assert "service run" in target
 
 

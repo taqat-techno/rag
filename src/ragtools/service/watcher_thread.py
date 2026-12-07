@@ -343,6 +343,11 @@ class WatcherThread(threading.Thread):
             if not self._stop_event.is_set():
                 logger.error("Watcher error: %s", e)
                 log_activity("error", "watcher", f"Watcher error: {e}")
+                # Re-raise. Returning here looked like a clean exit to
+                # `run()`, so the retry/backoff and the give-up marker were
+                # unreachable for the failures they exist for, and the
+                # watcher stopped for good with one log line (#25).
+                raise
 
         logger.info("Watcher stopped")
         log_activity("info", "watcher", "Watcher stopped")

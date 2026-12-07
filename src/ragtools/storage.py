@@ -60,6 +60,15 @@ _HTTP_LIMITS = httpx.Limits(
     keepalive_expiry=30.0,
 )
 
+#: Seconds a request to a server engine may take before the client gives up.
+#: Explicit because the inherited default is httpx's 5 s, and a delete-by-path
+#: with ``wait=true`` on a large collection takes longer than that: the engine
+#: log on one install shows them finishing in 8.6 s and 11.4 s, 3 and 6 seconds
+#: after the client had already reported "timed out" (#25). A dead engine is
+#: still noticed at once (connection refused is not a timeout); only a HUNG
+#: one now takes this long to report.
+ENGINE_TIMEOUT_S = 60
+
 
 @dataclass(frozen=True)
 class Capabilities:
@@ -167,6 +176,7 @@ class ExternalBackend(StorageBackend):
         if self._client is None:
             self._client = QdrantClient(
                 url=self._url, api_key=self._api_key, limits=_HTTP_LIMITS,
+                timeout=ENGINE_TIMEOUT_S,
             )
         return self._client
 
@@ -214,6 +224,7 @@ class ManagedBackend(StorageBackend):
             # the inherited keep-alive-disabling default hits every time.
             self._client = QdrantClient(
                 url=self._url, api_key=self._api_key, limits=_HTTP_LIMITS,
+                timeout=ENGINE_TIMEOUT_S,
             )
         return self._client
 

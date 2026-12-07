@@ -3,13 +3,15 @@
 | | |
 |---|---|
 | **Owner** | TBD (proposed: eng lead) |
-| **Last validated against version** | 2.4.2 |
-| **Last reviewed** | 2026-04-18 |
+| **Last validated against version** | 3.5.3 (v1 contract and Host/Origin sections only; the rest was last validated against 2.4.2) |
+| **Last reviewed** | 2026-12-07 |
 | **Source of truth** | `src/ragtools/service/routes.py` |
 
 The Reg service exposes a FastAPI app at `127.0.0.1:<service_port>` (21420 installed, 21421 dev). No authentication — **bind localhost only; do not expose publicly**.
 
 ## Index
+- [v1 contract](#v1-contract)
+- [Host and Origin](#host-and-origin)
 - [Health](#health)
 - [Search](#search)
 - [Indexing](#indexing)
@@ -22,6 +24,50 @@ The Reg service exposes a FastAPI app at `127.0.0.1:<service_port>` (21420 insta
 - [Activity](#activity)
 - [Crash history](#crash-history)
 - [Shutdown](#shutdown)
+
+## v1 contract
+
+The routes and fields below are read by clients outside this repository (HTTP
+clients that call the service directly, without the bundled MCP server). They
+are a **stable contract**, pinned by `tests/test_http_contract_v1.py`.
+
+**Compatibility policy.** Within major version 3 the contract is **additive
+only**: fields and routes may be added; a field listed here is never renamed,
+removed, or given another type. A change that needs any of those ships in a
+major version. Clients must ignore fields they do not know.
+
+**How clients call it.** `http://127.0.0.1:<service_port>`, no credentials. The
+`Host` must be a loopback name (see [Host and Origin](#host-and-origin)).
+
+| Route | Fields in the contract |
+|---|---|
+| `GET /health` | `status` (string; `"ready"` when searchable, `"migrating"` during a layout migration), `version` (string), `storage_reachable` (bool), `storage_error` (string or null) |
+| `GET /api/projects` | `projects[]`.`project_id` (string) |
+| `GET /api/projects/{id}/status` | `path` (string), `name` (string), `mode` (`docs` \| `code` \| `general`), `last_indexed` (string or null), `stale` (bool) |
+| `GET /api/search?query=&project=&top_k=&structured=true` | `results[]`: `file_path` (string, **starts with `<project_id>/`**), `project_id` (string), `line_start` (int), `line_end` (int), `score` (float, 0–1), `text` (string), `chunk_type` (`code` \| `comment` \| `config` \| `documentation`) |
+| `GET /api/definitions?symbol=&project=&top_k=` | `definitions[]`: `file_path` (string), `project_id` (string), `line_start` (int), `line_end` (int) |
+
+Notes:
+
+- `file_path` in structured results keeps its `<project_id>/` prefix. Clients
+  strip it themselves. (The TEXT output prints each path once; that is a
+  different format and not part of this contract.)
+- `top_k` accepts 1–500. A larger value is a 422.
+- A search needs `project=` or `projects=`; without one the answer is a 422
+  `SCOPE_UNRESOLVED`.
+
+## Host and Origin
+
+The service has no authentication, and loopback is a network location rather
+than an authorization. Two checks run before any route (`service/hostcheck.py`):
+
+- **Host.** A request whose `Host` is not `127.0.0.1`, `localhost`, `[::1]`, the
+  configured `service_host`, or a name in the `allowed_hosts` setting is refused:
+  `403 {"error": ..., "code": "HOST_NOT_ALLOWED"}`.
+- **Origin, on writes.** A `POST`/`PUT`/`PATCH`/`DELETE` carrying an `Origin`
+  other than the service's own is refused:
+  `403 {"error": ..., "code": "ORIGIN_NOT_ALLOWED"}`. A request with no `Origin`
+  (every non-browser client) is unaffected, and reads are not checked on Origin.
 
 ## Health
 

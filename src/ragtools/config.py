@@ -511,6 +511,10 @@ class Settings(BaseSettings):
 
     # Service
     service_host: str = "127.0.0.1"
+    # Extra host names the HTTP API answers to, beyond the loopback names
+    # (127.0.0.1, localhost, [::1]) and ``service_host``. Empty by default: a
+    # request addressed to any other name is refused (see service/hostcheck.py).
+    allowed_hosts: list[str] = Field(default_factory=list)
     service_port: int = Field(default_factory=_default_service_port)
     log_level: str = "INFO"
 

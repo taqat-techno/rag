@@ -13,6 +13,92 @@ _Nothing yet._
 
 ---
 
+## [3.5.3] — 2026-12-07
+
+A patch release: MCP sessions start fast and stay connected when the service is
+down, unscoped searches use the project the session is working in, log files
+rotate on Windows, searches are counted, the watcher recovers from its own
+failures, and the HTTP API refuses requests a web page could forge. `runtime.db`
+gains a `searches` table (added in place; `user_version` stays 1, so 3.5.2 still
+opens it after a downgrade). No config, state-database or Qdrant format change.
+
+### Fixed
+
+- **The MCP handshake no longer waits for the service or the model** (#17). The
+  server answers `initialize` at once and decides its mode on the first tool
+  call; measured 0.59 s with the service down. With a managed or external
+  engine and the service stopped, tools now say the service is not running and
+  how to start it — not "run `rag index`" — and the session picks the service up
+  without a restart (it re-probes every 2 s).
+- **A search with no `project=` uses the session's project** (#18). The MCP
+  server resolves `CLAUDE_PROJECT_DIR` (else its working directory) to exactly
+  one indexed project and names it on the first line of the result
+  (`[RAG scope: project=<id> — resolved from ...]`). A folder that matches no
+  project, or only contains projects, is refused with the candidates listed;
+  nothing is ever searched across every project implicitly. Owner profile only.
+  New read-only route `GET /api/scope?cwd=`, filtered by `X-Client-Profile`.
+- **A project added while the service runs indexes on the first try** (#19). In
+  `per_project` mode its first index failed with `UnknownProject`, because the
+  project registry was synced only at startup.
+- **`service.log` rotates on Windows** (#20). The supervisor and the service
+  child held the file as stdout, so it could never be renamed; one install
+  reached a 304 MB `service.log.1` of rollover tracebacks. Child output now goes
+  to `service.stdout.log` (new `tail_logs` source `service-output`); a failed
+  rollover backs off for 60 s instead of retrying on every record; the engine
+  drops its per-request access log.
+- **`rag service stop` no longer orphans the engine on Windows.**
+  `os.kill(pid, SIGINT)` is `TerminateProcess` there; the service now raises
+  SIGINT in-process so shutdown runs.
+- **The watcher restarts after a failure inside its loop** (#25). The failure
+  was caught and the watcher returned as if stopped on purpose, so the retry,
+  the backoff and the "gave up" banner never ran: it stopped for good behind
+  one log line.
+- **A file that vanishes mid-run is skipped, not an error** (#25). One file
+  deleted between the scan and the read aborted the whole incremental run with
+  `Indexing error ... No such file or directory`.
+- **Intermittent `timed out` during indexing** (#25). The engine client
+  inherited a 5 s request limit, and deleting a file's old vectors from a large
+  collection took 8.6 s and 11.4 s in the engine log — it finished after the
+  client had given up. The limit is now 60 s and deletes are retried like
+  upserts.
+- **Text search output prints each path once** (#22) — `rag/docs/x.md`, not
+  `rag/rag/docs/x.md` — labels each compact result with its score and
+  confidence, and no longer merges different sections of one document. The
+  structured `file_path` is unchanged.
+
+### Added
+
+- **Search telemetry** (#21): every search through `/api/search`,
+  `/api/dev-search` and `/api/definitions` is recorded in `runtime.db`
+  (client, tool, projects, result count, top score, latency, outcome). Query
+  text is **off** by default (`usage_record_query_text`). Read it with
+  `GET /api/usage` or `rag usage`. Retention: 90 days and 200,000 rows by
+  default, pruned by a maintenance task.
+- **Host and Origin checks on the HTTP API** (#24). A request whose `Host` is
+  not a loopback name is refused (`403 HOST_NOT_ALLOWED`), and a write carrying
+  another site's `Origin` is refused (`403 ORIGIN_NOT_ALLOWED`). This closes
+  DNS-rebinding and cross-site-POST access from a web page in the user's
+  browser. Clients that call `127.0.0.1` or `localhost` and send no `Origin`
+  are unaffected. New setting `allowed_hosts` for any other name. This is not
+  authentication: any local process can still call the API.
+- **A published v1 HTTP contract** (#23): the routes and fields external
+  clients read are listed in the HTTP API reference, additive-only within
+  major version 3, and pinned by `tests/test_http_contract_v1.py`.
+- **Per-phase start-up timing** (#26): one `Startup timing: ...` line in
+  `service.log` once the service is ready, measured from process creation.
+- **`snippet_chars`** on `/api/search` (50–20,000, default 600) and on the MCP
+  `search_knowledge_base` tool.
+
+### Changed
+
+- `top_k` on `/api/search` and `/api/dev-search` is bounded to 1–500 (a larger
+  value returns 422). The largest known client sends 120.
+- The build fails, instead of warning, when the frozen bundle cannot print its
+  version or import what the service needs (`rag smoke-imports`). This caught
+  transformers' `kernels` package shipping without its data file.
+
+---
+
 ## [3.5.2] — 2026-11-06
 
 A patch release: indexing stops walking what it was told to ignore, and stops

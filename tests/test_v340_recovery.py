@@ -430,7 +430,7 @@ class RecoveringOwner:
 
 @pytest.fixture
 def stalled(tmp_path):
-    """LAKOSHA-TAQAT: 25 units, 1 done over an EMPTY collection, 24 blocked."""
+    """One installed machine: 25 units, 1 done over an EMPTY collection, 24 blocked."""
     settings = types.SimpleNamespace(
         state_db=str(tmp_path / "index_state.db"),
         data_dir=str(tmp_path),

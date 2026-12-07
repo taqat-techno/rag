@@ -116,7 +116,10 @@ def test_uncaught_error_returns_json_500(monkeypatch):
     app_module._settings = object()
     try:
         app = create_app()
-        with TestClient(app, raise_server_exceptions=False) as tc:
+        # The stub settings below carry no `allowed_hosts`, so address the app by
+        # a loopback name, as a real client does (see service/hostcheck.py).
+        with TestClient(app, raise_server_exceptions=False,
+                        base_url="http://127.0.0.1:21420") as tc:
             r = tc.get("/health")
         assert r.status_code == 500
         assert r.headers["content-type"].startswith("application/json")

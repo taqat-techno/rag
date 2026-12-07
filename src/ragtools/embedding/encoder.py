@@ -5,7 +5,7 @@ complete Hugging Face cache inside the bundle (``rag.spec`` adds
 ``build/model_cache``), and yet v3.3.0 constructed ``SentenceTransformer`` with a
 bare Hub repo id and no offline flag. A bare id is resolved *against the Hub* on
 every construction, cache or no cache — the stack re-validates even files it has
-already recorded as absent in ``.no_exist``. On ``LAKOSHA-TAQAT`` that produced
+already recorded as absent in ``.no_exist``. On one installed machine that produced
 
     HEAD https://huggingface.co/.../adapter_config.json
     [Errno 11001] getaddrinfo failed

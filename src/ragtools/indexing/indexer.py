@@ -248,11 +248,14 @@ def delete_file_points(
     file_path: str,
 ) -> None:
     """Delete all points belonging to a specific file from Qdrant."""
-    client.delete(
-        collection_name=collection_name,
-        points_selector=Filter(
-            must=[FieldCondition(key="file_path", match=MatchValue(value=file_path))]
+    retry_call(
+        lambda: client.delete(
+            collection_name=collection_name,
+            points_selector=Filter(
+                must=[FieldCondition(key="file_path", match=MatchValue(value=file_path))]
+            ),
         ),
+        describe=f"delete one file's points from {collection_name!r}",
     )
 
 
@@ -281,11 +284,16 @@ def delete_files_points(
         return 0
     for i in range(0, len(paths), _DELETE_BATCH):
         window = paths[i : i + _DELETE_BATCH]
-        client.delete(
-            collection_name=collection_name,
-            points_selector=Filter(
-                must=[FieldCondition(key="file_path", match=MatchAny(any=window))]
+        # Retried like the upsert beside it. A delete by filter is idempotent:
+        # the second attempt removes whatever the first one left.
+        retry_call(
+            lambda w=window: client.delete(
+                collection_name=collection_name,
+                points_selector=Filter(
+                    must=[FieldCondition(key="file_path", match=MatchAny(any=w))]
+                ),
             ),
+            describe=f"delete {len(window)} files' points from {collection_name!r}",
         )
     return len(paths)
 

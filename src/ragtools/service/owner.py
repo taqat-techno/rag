@@ -47,6 +47,27 @@ _QDRANT_LOCAL_HARD_WARN = 20_000
 
 logger = logging.getLogger("ragtools.service")
 
+#: A file that was there when the project was scanned and is gone when its
+#: turn to be read comes up. Editors save through a temp file and build tools
+#: churn their outputs, so this is routine, not an error (#25).
+_VANISHED = (FileNotFoundError, NotADirectoryError)
+
+
+def _hash_or_vanished(file_path, stats):
+    """The file's hash, or ``None`` if it no longer exists.
+
+    A vanished file is skipped and counted, never raised: one missing file
+    used to abort the whole run with "Indexing error ... No such file or
+    directory". Its vectors are left for the next run's deletion sweep, which
+    also removes its state row; dropping them here would do half of that.
+    """
+    try:
+        return IndexState.hash_file(file_path)
+    except _VANISHED:
+        stats["vanished"] = stats.get("vanished", 0) + 1
+        logger.debug("Skipped a file that vanished before it was read: %s", file_path)
+        return None
+
 #: What :meth:`QdrantOwner.get_status_projects` may say about one project.
 #: Exactly one applies at a time and each names a DIFFERENT remedy — which is
 #: the entire point. The dashboard used to render one string, "Not indexed yet",
@@ -490,13 +511,21 @@ class QdrantOwner:
         """
         prepared = []
         for pid, relative_path, file_hash, file_path in window:
-            chunks = chunk_file(
-                file_path=file_path,
-                project_id=pid,
-                relative_path=relative_path,
-                chunk_size=self._settings.chunk_size,
-                chunk_overlap=self._settings.chunk_overlap,
-            )
+            try:
+                chunks = chunk_file(
+                    file_path=file_path,
+                    project_id=pid,
+                    relative_path=relative_path,
+                    chunk_size=self._settings.chunk_size,
+                    chunk_overlap=self._settings.chunk_overlap,
+                )
+            except _VANISHED:
+                # Hashed, then gone before it was chunked. NOT `emptied`:
+                # that would drop its vectors without its state row.
+                stats["vanished"] = stats.get("vanished", 0) + 1
+                logger.debug("Skipped a file that vanished before it was read: %s",
+                             file_path)
+                continue
             if chunks:
                 # Redaction + source_class on the SERVICE path (this bypasses
                 # index_file): secrets never reach the vector or the payload,
@@ -1588,7 +1617,10 @@ class QdrantOwner:
             for n, (pid, file_path) in enumerate(files, start=1):
                 _tick(n, total_files, "chunk")
                 relative_path = self._resolve_relative_path(pid, file_path)
-                yield pid, relative_path, IndexState.hash_file(file_path), file_path
+                file_hash = _hash_or_vanished(file_path, stats)
+                if file_hash is None:
+                    continue
+                yield pid, relative_path, file_hash, file_path
 
         emptied = self._stream_index(_work(), total_files, _tick, stats, "files_indexed")
         self._drop_stale_vectors(emptied, stats, "deleted")
@@ -1725,7 +1757,9 @@ class QdrantOwner:
                     # a forced full re-index sat at 0/None for twenty minutes.
                     _tick(n, total_files, "chunk")
                     relative_path = self._resolve_relative_path(pid, file_path)
-                    current_hash = IndexState.hash_file(file_path)
+                    current_hash = _hash_or_vanished(file_path, stats)
+                    if current_hash is None:
+                        continue
                     # Two independent reasons a matching hash may not mean "already
                     # in the store": the STORE changed (`trustworthy` False — every
                     # project), or THIS PROJECT's collection changed (`stale_projects`
@@ -2288,7 +2322,10 @@ class QdrantOwner:
             for n, (pid, file_path) in enumerate(files, start=1):
                 _tick(n, total, "chunk")
                 relative_path = self._resolve_relative_path(pid, file_path)
-                yield pid, relative_path, IndexState.hash_file(file_path), file_path
+                file_hash = _hash_or_vanished(file_path, stats)
+                if file_hash is None:
+                    continue
+                yield pid, relative_path, file_hash, file_path
 
         emptied = self._stream_index(_work(), total, _tick, stats, "files_indexed")
         self._drop_stale_vectors(emptied, stats, "deleted")
