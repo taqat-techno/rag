@@ -905,6 +905,17 @@ class QdrantOwner:
                 tracked = {r["file_path"] for r in state.get_all_for_project(project_id)}
             else:
                 tracked = state.get_all_paths()
+                # A project the scan could not see is not a project whose
+                # files were deleted (#54). Through 3.5.3 a DISABLED project,
+                # or one whose path was missing (an unplugged drive), had
+                # every file purged here — and the service runs this at
+                # every start. Keep their rows; deleting a project's data
+                # stays an explicit act. A project gone from the config
+                # entirely has no owner left, so its rows are still swept.
+                unseen = self._unscanned_project_ids()
+                if unseen:
+                    for pid in unseen:
+                        tracked -= {r["file_path"] for r in state.get_all_for_project(pid)}
             missing = tracked - current_paths
             if not missing:
                 return
@@ -1211,6 +1222,26 @@ class QdrantOwner:
         except Exception:  # noqa: BLE001
             logger.exception("registry-integrity reconciliation failed")
             return None
+
+    def _unscanned_project_ids(self) -> set[str]:
+        """Configured projects an all-projects scan skips: disabled, or with a
+        path that is not an existing directory.
+
+        The same two conditions ``scanner.scan_configured_projects`` skips on,
+        so "not scanned" here means exactly "not looked at", never "looked at
+        and found empty".
+        """
+        unseen: set[str] = set()
+        for project in self._settings.projects:
+            if not project.enabled:
+                unseen.add(project.id)
+                continue
+            try:
+                if not Path(project.path).is_dir():
+                    unseen.add(project.id)
+            except OSError:
+                unseen.add(project.id)
+        return unseen
 
     def _collections_for_path(self, state, relative_path: str) -> list[str]:
         """Which collection(s) hold a tracked path's points.
