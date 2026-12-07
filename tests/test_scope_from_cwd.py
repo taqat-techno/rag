@@ -102,11 +102,40 @@ def test_prefix_sibling_is_not_a_parent(tmp_path):
     assert r.project_id is None
 
 
-@pytest.mark.skipif(os.name != "nt", reason="case-insensitive paths are a Windows property")
-def test_case_and_separator_differences_do_not_matter(tree):
+def _case_insensitive(path) -> bool:
+    """Whether the volume holding ``path`` folds case (asked, not assumed)."""
+    flipped = str(path).swapcase()
+    return flipped != str(path) and os.path.exists(flipped) and \
+        os.path.samefile(flipped, str(path))
+
+
+@pytest.fixture
+def case_insensitive_tree(tree):
+    ws, _ = tree
+    if not _case_insensitive(ws / "alpha"):
+        pytest.skip("this volume is case-sensitive")
+    return tree
+
+
+def test_case_and_separator_differences_do_not_matter(case_insensitive_tree):
+    tree = case_insensitive_tree
     ws, projects = tree
     weird = str(ws / "alpha" / "src").upper().replace("\\", "/")
     assert resolve_from_cwd(weird, projects).project_id == "alpha"
+
+
+def test_case_is_judged_by_the_filesystem_not_normcase(case_insensitive_tree, monkeypatch):
+    """macOS: `os.path.normcase` does not fold case there, but the default
+    volume does. Simulated on any case-insensitive volume by making `_norm`
+    case-preserving, as it is on macOS (portability audit, 2026-12-07)."""
+    import ragtools.retrieval.scope as scope
+
+    ws, projects = case_insensitive_tree
+    monkeypatch.setattr(scope, "_norm",
+                        lambda p: os.path.normpath(os.path.abspath(p)))
+    other_case = str(ws / "alpha" / "src").swapcase()
+
+    assert resolve_from_cwd(other_case, projects).project_id == "alpha"
 
 
 def test_missing_cwd_is_no_match(tree):
