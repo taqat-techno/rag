@@ -299,7 +299,7 @@ def _enter_direct_mode() -> None:
         if not qdrant_path.exists():
             _init_error = (
                 "Knowledge base not initialized. "
-                "Run `rag index <path>` to index your Markdown files first."
+                "Run `rag index` to index your projects first."
             )
         else:
             client = _settings.get_qdrant_client()
@@ -316,7 +316,7 @@ def _enter_direct_mode() -> None:
                     missing = ", ".join(expected[:3]) + ("…" if len(expected) > 3 else "")
                     _init_error = (
                         f"No indexed collection found (expected {missing}). "
-                        "Run `rag index <path>` to create the index."
+                        "Run `rag index` to create the index."
                     )
             finally:
                 del client
@@ -2146,7 +2146,7 @@ def _direct_index_status() -> str:
         if count == 0:
             return (
                 "[RAG STATUS] Collection exists but is empty. "
-                "Run `rag index <path>` to populate it."
+                "Run `rag index` to populate it."
             )
 
         # Augment direct-mode output to match proxy-mode key set so agents

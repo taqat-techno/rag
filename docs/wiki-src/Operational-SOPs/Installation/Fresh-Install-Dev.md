@@ -3,12 +3,12 @@
 | | |
 |---|---|
 | **Owner** | TBD (proposed: eng lead) |
-| **Last validated against version** | 2.4.2 |
-| **Last reviewed** | 2026-04-18 |
+| **Last validated against version** | 3.5.3 |
+| **Last reviewed** | 2026-12-07 |
 | **Status** | Draft |
 
 ## Purpose
-Stand up a working Reg development environment from a fresh clone — for contributors, for headless macOS/Linux users, and for anyone running Reg from source.
+Stand up a working Reg development environment from a fresh clone — for contributors and for anyone running Reg from source. (Each GitHub Release also ships prebuilt bundles: `RAGTools-<version>-macOS-arm64.zip` and `RAGTools-<version>-linux-x86_64.tar.gz`, besides the Windows installer and portable zip.)
 
 ## Scope
 Covers source install via `pip install -e ".[dev]"`. Does NOT cover the Windows installer (see [Fresh Install (Packaged)](Operational-SOPs-Installation-Fresh-Install-Packaged)), upgrades (Phase 6 Release SOP), or repair (see [Repair Broken Installation](Operational-SOPs-Repair-Repair-Broken-Installation)).
@@ -18,7 +18,7 @@ Covers source install via `pip install -e ".[dev]"`. Does NOT cover the Windows 
 ```mermaid
 flowchart TD
     Start([I want to use Reg]) --> Q1{What do I need?}
-    Q1 -->|"Develop Reg itself<br/>or headless macOS/Linux"| Dev["Fresh Install (Dev) - you are here"]
+    Q1 -->|"Develop Reg itself<br/>or run from source"| Dev["Fresh Install (Dev) - you are here"]
     Q1 -->|"Use Reg on Windows<br/>without touching Python"| Pkg["Fresh Install (Packaged)"]
     Q1 -->|"Contribute a PR"| Dev
 ```
@@ -68,13 +68,15 @@ flowchart TD
    rag version
    rag doctor
    ```
-   `rag doctor` is the canonical readiness check — it prints config path, data dir, service status, encoder availability.
+   `rag doctor` is the canonical readiness check — it prints installed package versions, service status, data dir, state DB, collection(s), ignore rules, login-startup registration, index freshness, watcher, project paths and log path. It does not load the encoder.
+
+   Note: the first `rag` command that loads settings (e.g. `rag doctor`, not `rag version`) writes a canonical v3 `./ragtools.toml` in the current directory if none exists — `storage_backend = "embedded"` (a source checkout has no bundled `qdrant` binary, unless one is configured via `qdrant_binary`, placed in `<data_dir>/bin`, or on `PATH`) and `collection_strategy = "per_project"`.
 
 6. **Run the test suite (optional, recommended for contributors):**
    ```
    pytest
    ```
-   All tests use `QdrantClient(":memory:")`; no on-disk Qdrant is touched.
+   Tests use `QdrantClient(":memory:")` or stores under temporary directories; your `./data/` is not touched.
 
 7. **Optional — start the service:**
    ```
@@ -84,11 +86,11 @@ flowchart TD
 
 ## Validation / expected result
 
-- `rag version` prints the `pyproject.toml` version.
-- `rag doctor` exits `0` and shows no BLOCKER lines.
+- `rag version` prints `ragtools v<version>` matching `pyproject.toml`.
+- `rag doctor` shows no `ERROR` / `MISSING` / `NOT FOUND` rows. (It always exits `0`; for a scriptable verdict use `rag doctor --json` and check `"ok"`.) `Service NOT RUNNING` and `Data directory NOT CREATED` are normal before the first start/index.
 - Import probe: `python -c "import ragtools; print(ragtools.__version__)"` prints the version.
-- If service was started: `curl http://127.0.0.1:21421/health` returns **200** once the encoder has loaded (5-10 s the first time).
-- Directory `./data/` is created only on first index or first service start — its absence before that is normal.
+- If service was started: `curl http://127.0.0.1:21421/health` returns **200** once the encoder has loaded (5-10 s the first time; the first run may also download the embedding model).
+- Directory `./data/` is created on first index or first service start — its absence before that is normal. `RAG_DATA_DIR` overrides it.
 
 ## Failure modes
 
@@ -98,13 +100,13 @@ flowchart TD
 | `pip install ... fails on torch wheel` | CPU/wheel mismatch or no network | Retry on a stable connection; `pip install --upgrade pip` first; ensure Python is 3.12. |
 | `ModuleNotFoundError` at import | Venv not activated; install skipped | Activate venv, re-run `pip install -e ".[dev]"`. |
 | `rag` command not found | Venv inactive, or shell needs reopen | Activate venv. |
-| `rag doctor` reports service port in use | Another process on 21421 | [Port 21420 In Use](Runbooks-Port-21420-In-Use) covers the general pattern. |
+| `rag service status` reports port 21421 occupied by a non-ragtools process | Another process on 21421 | [Port Conflict Resolution](Operational-SOPs-Service-Port-Conflict-Resolution). |
 | Test suite fails on `sentence-transformers` download | Offline / firewall blocks Hugging Face | Pre-seed `~/.cache/huggingface/` from an online machine. |
 
 ## Recovery / rollback
 
 - Remove the venv: `rm -rf .venv` (macOS/Linux) or `Remove-Item .venv -Recurse -Force` (PowerShell).
-- Remove state: `rm -rf ./data/` — forfeits the current index. Safe because no other process should be using it. See [Single-Process Invariant](Core-Concepts-Single-Process-Invariant).
+- Remove state: stop the service first (`rag service stop`), then `rm -rf ./data/` — forfeits the current index. See [Single-Process Invariant](Core-Concepts-Single-Process-Invariant). Delete `./ragtools.toml` too only if you also want to lose the project list.
 - Start fresh from step 2.
 
 ## Related code paths

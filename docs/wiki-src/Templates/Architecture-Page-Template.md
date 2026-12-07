@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Owner** | TBD |
-| **Last validated against version** | 2.4.2 |
+| **Last validated against version** | 3.5.3 |
 | **Related decisions** | [Decision N](Standards-and-Governance-Architecture-Decisions) |
 
 ## Context

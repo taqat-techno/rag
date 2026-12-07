@@ -300,7 +300,7 @@ def status():
         # Direct mode
         state_path = Path(settings.state_db)
         if not state_path.exists():
-            console.print("[yellow]No index state found.[/yellow] Run `rag index <path>` first.")
+            console.print("[yellow]No index state found.[/yellow] Run `rag index` first.")
             return
 
         try:
@@ -366,13 +366,13 @@ def doctor(
     if data_path.exists():
         checks.append(("Data directory", "OK", str(data_path)))
     else:
-        checks.append(("Data directory", "NOT CREATED", "Run `rag index <path>` first"))
+        checks.append(("Data directory", "NOT CREATED", "Run `rag index` first"))
 
     state_path = Path(settings.state_db)
     if state_path.exists():
         checks.append(("State DB", "OK", str(state_path)))
     else:
-        checks.append(("State DB", "NOT CREATED", "Run `rag index <path>` first"))
+        checks.append(("State DB", "NOT CREATED", "Run `rag index` first"))
 
     if data_path.exists():
         try:
@@ -717,7 +717,7 @@ def projects():
     else:
         state_path = Path(settings.state_db)
         if not state_path.exists():
-            console.print("[yellow]No index state found.[/yellow] Run `rag index <path>` first.")
+            console.print("[yellow]No index state found.[/yellow] Run `rag index` first.")
             return
 
         try:

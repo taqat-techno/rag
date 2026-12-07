@@ -3,11 +3,11 @@
 | | |
 |---|---|
 | **Owner** | TBD |
-| **Last validated against version** | 2.4.2 |
-| **Last reviewed** | 2026-04-18 |
+| **Last validated against version** | 3.5.3 |
+| **Last reviewed** | 2026-12-07 |
 | **Status** | **STUB** — awaiting authoritative catalog from [Q-2](Development-SOPs-Documentation-Open-Questions) and [Q-3](Development-SOPs-Documentation-Open-Questions) |
 
-> **This is a scaffolded stub.** The `F-001..F-012` failure catalog and the `P-RULE` / `P-DEDUPE` pattern codes are referenced by the `rag-log-monitor` agent and the `/rag:rag-doctor` skill, but their authoritative definitions are not yet in the repo. Tables below are ready to populate; rows stay empty until the catalog is provided.
+> **This is a scaffolded stub.** The `F-NNN` failure catalog and the `P-RULE` / `P-DEDUPE` pattern codes are defined in the **rag-plugin** (a separate repository), not in this repo: `skills/ragtools-ops/references/known-failures.md` (F-001..F-015 as of plugin 0.22.1), the classifier rubric in `commands/doctor.md` (`/rag:doctor`), and the `rag-log-scanner` agent. Whether this wiki mirrors that catalog is what Q-2 / Q-3 decide; rows here stay empty until then.
 
 ## Symptom → runbook router
 
@@ -61,7 +61,7 @@ Populated once [Q-3](Development-SOPs-Documentation-Open-Questions) resolves.
 
 ## What is known today (unofficial taxonomy)
 
-The `rag-log-monitor` agent watches 54 issue types. These are not the same as `F-NNN` codes, but they constitute the de-facto catalog the doctor flow uses. Grouped categories (from the agent definition):
+The repo's `rag-log-monitor` agent (`.claude/agents/rag-log-monitor.md`) detects 18 categories of issues. These are not the same as `F-NNN` codes. Categories (from the agent definition):
 
 - Python exceptions and tracebacks
 - Failed test cases
@@ -86,9 +86,9 @@ This page will be regenerated (not simply edited) once Q-2 / Q-3 provides an aut
 
 ## Code paths (for the forthcoming catalog)
 
-- `.claude/agents/rag-log-monitor.md` — current categorization source.
-- `.claude/skills/` — `/rag:rag-doctor` skill (plugin-bundled) — classifier entry point.
-- `src/ragtools/service/crash_history.py` — where persistent failure markers are written.
+- `.claude/agents/rag-log-monitor.md` — this repo's log categorization source.
+- rag-plugin `commands/doctor.md` (`/rag:doctor`) and `agents/rag-log-scanner.md` — classifier entry points (plugin repo, not this one).
+- `src/ragtools/service/crash_history.py` — where persistent failure markers are read and dismissed (`GET /api/crash-history`).
 
 ## Related
 

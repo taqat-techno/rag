@@ -3,18 +3,20 @@
 | | |
 |---|---|
 | **Owner** | TBD |
-| **Last validated against version** | 2.4.2 |
-| **Last reviewed** | 2026-04-18 |
+| **Last validated against version** | 3.5.3 |
+| **Last reviewed** | 2026-12-07 |
 | **Related failure codes** | TBD — see [Known Failure Codes](Reference-Known-Failure-Codes) |
 | **Status** | Draft |
 
 Covers installed default port **21420** and dev default **21421** interchangeably. This is the reactive triage view; for the operational "change the port" flow see [Port Conflict Resolution](Operational-SOPs-Service-Port-Conflict-Resolution).
 
+Not covered here: the managed Qdrant engine's own ports (**21500** HTTP / **21501** gRPC). An occupied engine port is resolved before anything is spawned — the service reattaches only if its ownership manifest vouches for the listener, otherwise it refuses and falls back to the embedded engine with the reason in `/health` → `storage_degraded_reason`. Do not kill whatever holds 21500 to "fix" that.
+
 ## Symptom
 
-- `rag service start` fails at bind with "address already in use" or equivalent.
-- `rag doctor` reports **Service: NOT RUNNING** despite a service appearing to be alive on the port.
-- Service starts but another process still listens on the same port, leading to garbled health probes.
+- `rag service start` prints "Service started" (it only spawns a detached process), but the service never answers; the bind error is in `{data_dir}/logs/service.stdout.log` / `service.log`. With `--wait` the start fails after the timeout.
+- `rag service status` prints **Port N is occupied by a non-ragtools process (PID x)** — a listener answered `/health` without the ragtools identity markers and no ragtools PID is alive.
+- `rag doctor` disagrees with what you see on the port. Its Service row only checks for an HTTP 200 from `/health` and does not verify identity, so a foreign server returning 200 shows as RUNNING; use `rag service status`, which does.
 
 ## Quick check
 
@@ -30,7 +32,7 @@ Replace 21420 with 21421 on dev.
 |---|---|
 | `netstat -ano \| findstr <port>` | PID of the current listener |
 | `tasklist /FI "PID eq <pid>"` | What the listening PID actually is |
-| `rag service status` | Whether the legitimate Reg service is that listener |
+| `rag service status` | Whether the legitimate Reg service is that listener (exit 0 running/starting, 1 down or foreign listener, 2 internal error) |
 | `rag doctor` | End-to-end config + service + collection health |
 
 ## Root causes
@@ -43,12 +45,12 @@ Replace 21420 with 21421 on dev.
 ## Fix procedure
 
 ### If cause = Reg service already running
-Do nothing. `rag service start` is a no-op in spirit; use `rag service status` / `rag service restart` if needed.
+Do nothing. `rag service start` refuses with "Service already running (PID n)" or "Supervisor already running (PID n)"; use `rag service status`, or `rag service stop` followed by `rag service start` if a restart is needed (there is no `rag service restart` command).
 
 ### If cause = stray Reg process
 1. Get the PID from the netstat / lsof output.
-2. `rag service stop` — attempts graceful shutdown via `POST /api/shutdown` then PID kill.
-3. If still running: kill directly — Windows: `taskkill /PID <pid> /F`; Unix: `kill -9 <pid>`.
+2. `rag service stop` — reads the instance id from `GET /identity`, sends `POST /api/shutdown?confirm=<instance_id>`, waits up to 6 s, then force-kills the PIDs in `supervisor.pid` (first, so it cannot respawn) and `service.pid`.
+3. If still running: kill directly — Windows: `taskkill /PID <pid> /F`; Unix: `kill -9 <pid>`. Only kill a PID you have confirmed is a `rag` process. A force-killed service using the managed backend leaves its `qdrant.exe` running; the next start reattaches to it through the ownership manifest, so do not kill the engine separately.
 4. Retry `rag service start`.
 
 ### If cause = another app

@@ -3,8 +3,8 @@
 | | |
 |---|---|
 | **Owner** | TBD (proposed: docs lead) |
-| **Last validated against version** | 2.4.2 |
-| **Last reviewed** | 2026-04-18 |
+| **Last validated against version** | 3.5.3 |
+| **Last reviewed** | 2026-12-07 |
 | **Status** | Active |
 
 ## Purpose
@@ -14,7 +14,7 @@ Sync the authoritative source at `docs/wiki-src/` to the published GitHub Wiki s
 Covers both publish paths:
 
 - **Manual** — `scripts/publish_wiki.ps1` (PowerShell; run locally).
-- **CI** — `.github/workflows/publish-wiki.yml` (GitHub Actions; runs on `main` push touching `docs/wiki-src/**`).
+- **CI** — `.github/workflows/publish-wiki.yml` (GitHub Actions; runs on a push to `master` or `main` touching `docs/wiki-src/**`; the default branch is `master`).
 
 Does not cover authoring individual pages (see [Documentation Standards](Standards-and-Governance-Documentation-Standards)).
 
@@ -23,11 +23,11 @@ Does not cover authoring individual pages (see [Documentation Standards](Standar
 ```mermaid
 flowchart LR
     Edit[Edit docs/wiki-src/] --> PR[Open PR]
-    PR --> CI{CI: test.yml + publish-wiki.yml validate}
+    PR --> CI{CI: test.yml}
     CI -- green --> Review[Human review]
-    Review --> Merge[Merge to main]
-    Merge --> WF[publish-wiki.yml runs on main]
-    WF --> V[Validate: list + slug + lychee + mermaid]
+    Review --> Merge[Merge to master]
+    Merge --> WF[publish-wiki.yml runs on master]
+    WF --> V[Validate: list + slug + lint/lychee/mermaid informational]
     V --> Sync[Clone &lt;repo&gt;.wiki.git<br/>purge + copy with slug transform<br/>commit + push]
     Sync --> Live[GitHub Wiki updates]
 
@@ -36,13 +36,13 @@ flowchart LR
 ```
 
 ## Trigger
-- A PR touching `docs/wiki-src/**` merges to `main`.
+- A PR touching `docs/wiki-src/**` merges to `master`. (`publish-wiki.yml` does not run on pull requests, so nothing validates wiki pages before merge.)
 - Manual republish needed — e.g. after an accidentally deleted wiki page.
 - A workflow-dispatch run with `dry_run=false`.
 
 ## Preconditions
 - [ ] Push access to `<repo>.wiki.git` (GitHub Actions uses `GITHUB_TOKEN`; manual runs use the user's git credentials).
-- [ ] Local clone on `main` and up to date (manual path only).
+- [ ] Local clone on `master` and up to date (manual path only).
 - [ ] No uncommitted changes under `docs/wiki-src/`.
 - [ ] **Wiki has been initialized** — create one page manually in the GitHub UI the first time. `.wiki.git` cannot be cloned until at least one wiki page exists.
 
@@ -61,14 +61,16 @@ Both the PowerShell script and the CI workflow use identical transform logic, so
 
 ## Steps — CI path (production)
 
-Triggered automatically on merge to `main` when the diff touches `docs/wiki-src/**`, `.github/workflows/publish-wiki.yml`, or `scripts/publish_wiki.ps1`.
+Triggered automatically on a push to `master` (or `main`) when the diff touches `docs/wiki-src/**`, `.github/workflows/publish-wiki.yml`, or `scripts/publish_wiki.ps1`.
 
 1. **Validate job:**
    - Lists the page set.
    - Previews slug transforms.
    - Runs `markdownlint-cli2` (informational).
-   - Runs `lycheeverse/lychee-action` offline link check (blocking — fails on broken links).
+   - Runs `lycheeverse/lychee-action` offline link check (**informational** — `continue-on-error: true`, `fail: false`; lychee reads bare wiki-slug links as missing files, so it cannot block until a slug-aware validator exists).
    - Runs a Mermaid sanity check for unclosed fences and diagram-type lead lines (informational).
+
+   None of these steps can fail the job, so the publish job runs on every non-dry-run trigger.
 2. **Publish job** (skipped if `workflow_dispatch` with `dry_run=true`):
    - Clones `<repo>.wiki.git`.
    - Purges everything except `.git`.
@@ -88,7 +90,7 @@ Use when debugging the sync logic or doing a one-off republish:
 
 ## Validation / expected result
 - Wiki Home, sidebar, and all changed pages match the committed source.
-- No broken internal links (lychee passes).
+- No broken internal links (check by hand or read the informational lychee output; it does not gate the publish).
 - No unrendered Mermaid blocks — confirmed visually on a spot-check of changed pages.
 - Commit on the wiki repo matches the source-sha short prefix.
 
@@ -97,8 +99,8 @@ Use when debugging the sync logic or doing a one-off republish:
 |---|---|---|
 | Wiki not cloneable (CI or manual) | Wiki never initialized | Create one page manually in the GitHub UI, then re-run. |
 | Links broken after publish | Body uses source paths instead of slug form | Link using the slug form (e.g. `Operational-SOPs-Installation-Fresh-Install-Dev`). See [Documentation Standards](Standards-and-Governance-Documentation-Standards). |
-| Merge conflict on push | Someone edited the wiki UI directly | Wiki UI edits are not authoritative; the CI workflow force-overwrites on next run. Notify the editor to submit a PR against `docs/wiki-src/`. |
-| Lychee link check fails in CI | Relative-link target renamed or missing | Fix the link in the source page; re-merge. |
+| Push rejected (non-fast-forward) | Someone edited the wiki UI directly between clone and push | Wiki UI edits are not authoritative. The workflow does a plain `git push`, not a force push, but it clones fresh and purges on every run, so re-running it overwrites the UI edit. Notify the editor to submit a PR against `docs/wiki-src/`. |
+| Lychee reports broken links in CI | Relative-link target renamed or missing — or a valid slug link lychee cannot resolve | Informational only. Fix genuine broken links in the source page; re-merge. |
 | Mermaid sanity check warns | Unclosed ```` ```mermaid ``` ```` fence or non-standard diagram type | Inspect the flagged file; fix the diagram. |
 | Publish job runs on workflow_dispatch dry-run | Misconfig of the dispatch input | Re-run with `dry_run=true` explicitly, or leave default (`false`) for real publish. |
 | Manual and CI output diverge | One was run against a different commit | Always run manual with `-DryRun` first and compare output to the last CI validate log. |
@@ -124,4 +126,5 @@ Follow this with a source-repo fix so the next merge does not republish the brok
 - Manual workflow dispatch via the GitHub Actions UI for `publish-wiki.yml` — use `dry_run=true` to validate without pushing.
 
 ## Change log
+- 2026-12-07 — Revalidated against 3.5.3: triggers on `master`/`main` pushes (not PRs); lychee is informational, not blocking; the publish push is not forced.
 - 2026-04-18 — Promoted from Phase 1 draft to Phase 10 active SOP. CI workflow activated with lychee link checking and slug-transform parity.

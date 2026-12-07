@@ -1,8 +1,8 @@
 # Reg / ragtools Wiki
 
-Local-first, Markdown-only RAG system. Claude CLI searches a local Qdrant knowledge base first, then completes answers using its own reasoning.
+Local-first RAG system over documentation, with opt-in source-code and config indexing per project. Claude CLI searches a local Qdrant knowledge base first, then completes answers using its own reasoning.
 
-**No Docker. No cloud. No containers.** Python 3.12 · Qdrant (local mode) · Sentence-Transformers · Claude CLI (MCP).
+**No Docker. No cloud. No containers.** Python 3.12 · Qdrant (embedded, or a supervised local `qdrant.exe`) · Sentence-Transformers · Claude CLI (MCP).
 
 ## Read these first
 
@@ -31,6 +31,6 @@ Local-first, Markdown-only RAG system. Claude CLI searches a local Qdrant knowle
 
 ## Status
 
-- **Current version:** 2.4.2
-- **Platforms:** Windows 11, macOS (arm64)
+- **Current version:** 3.5.3 — each page states the version it was last validated against.
+- **Platforms:** Windows 11, macOS (arm64), Linux (x86_64)
 - **Source of truth:** `docs/wiki-src/` in the main repo. Edits made directly in the GitHub Wiki UI are overwritten on next publish.

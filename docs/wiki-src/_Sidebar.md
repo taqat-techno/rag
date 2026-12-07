@@ -52,7 +52,7 @@
 - [Add a New Slash Command](Development-SOPs-Skills-Add-a-New-Slash-Command)
 - [Add a New HTTP Endpoint](Development-SOPs-HTTP-API-Add-a-New-Endpoint)
 - [Hook Safety Rules](Development-SOPs-Hooks-Hook-Safety-Rules)
-- [Add a New Plugin (planned)](Development-SOPs-Plugins-Add-a-New-Plugin)
+- [Add a New Plugin](Development-SOPs-Plugins-Add-a-New-Plugin)
 - [Install-Upgrade-Repair Test Matrix](Development-SOPs-Testing-Install-Upgrade-Repair-Test-Matrix)
 - [Release Checklist](Development-SOPs-Release-Release-Checklist)
 - [Winget Submission](Development-SOPs-Release-Winget-Submission)
@@ -68,7 +68,6 @@
 - [Pre-v2.4.1 Reset Blocked](Runbooks-Pre-v2-4-1-Reset-Blocked)
 
 **Reference**
-- [CLI](Reference-CLI)
 - [HTTP API](Reference-HTTP-API)
 - [MCP Tools](Reference-MCP-Tools)
 - [Configuration Keys](Reference-Configuration-Keys)

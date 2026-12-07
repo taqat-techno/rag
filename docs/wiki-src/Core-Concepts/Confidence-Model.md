@@ -3,12 +3,12 @@
 | | |
 |---|---|
 | **Owner** | TBD (proposed: eng lead) |
-| **Last validated against version** | 2.4.2 |
-| **Last reviewed** | 2026-04-18 |
+| **Last validated against version** | 3.5.3 |
+| **Last reviewed** | 2026-12-07 |
 
 ## What the score is
 
-Each search result carries a cosine similarity score from `all-MiniLM-L6-v2`. Because embeddings are normalized at both index time and query time, scores are in `[0.0, 1.0]` — higher means more similar.
+Each search result carries a cosine similarity score from `all-MiniLM-L6-v2`. Embeddings are normalized at both index time and query time (`normalize_embeddings=True`), so the score is the cosine of the angle between query and chunk — higher means more similar. Only scores at or above the threshold are ever returned.
 
 ## Threshold and bands
 
@@ -19,16 +19,18 @@ flowchart TD
     T -- no --> H{score >= 0.7?}
     H -- yes --> HI[HIGH<br/>ground the answer<br/>cite source files]
     H -- no --> M{score >= 0.5?}
-    M -- yes --> MO[MODERATE<br/>use as context<br/>label from my notes<br/>suggest verification]
+    M -- yes --> MO[MODERATE<br/>use as context<br/>suggest verification]
     M -- no --> LO[LOW<br/>do not over-rely<br/>note low confidence]
 ```
 
 | Band | Range | User-facing behavior |
 |---|---|---|
-| **Excluded** | < `RAG_SCORE_THRESHOLD` (default `0.3`) | Not returned. |
-| **LOW** | `[0.3, 0.5)` | Returned with a visible "low confidence" label. Answers should note this. |
-| **MODERATE** | `[0.5, 0.7)` | Returned as context. Label as "from my notes" and recommend the user verify. |
+| **Excluded** | < `RAG_SCORE_THRESHOLD` (default `0.3`) | Not returned (passed to Qdrant as `score_threshold`). |
+| **LOW** | `[0.3, 0.5)` | Returned with a `LOW` label. Answers should note this. |
+| **MODERATE** | `[0.5, 0.7)` | Returned as context; recommend the user verify. |
 | **HIGH** | `>= 0.7` | Ground the answer directly. Cite source files inline. |
+
+The project-context pipeline (`search_project_context`) adds a small priority bonus by `chunk_type` (`retrieval/rerank.py`); there the band is computed from the adjusted score, and the output shows both numbers (`0.62→0.68 reranked`).
 
 ## Why these numbers
 
@@ -36,11 +38,7 @@ Chosen empirically against the evaluation harness (`scripts/eval_retrieval.py`) 
 
 ## Consumer contract
 
-The MCP server and the admin panel both surface the confidence band alongside the raw score. The retrieval rule in the project `CLAUDE.md` defines the exact language expected in answers:
-
-- **HIGH** — "ground the answer in them and cite source files inline."
-- **MODERATE** — "label as 'from my notes:' and suggest the user verify."
-- **LOW / empty** — "I checked your knowledge base and didn't find information about X."
+The MCP server, the HTTP API and the admin panel's search page all surface the confidence band alongside the raw score. How an agent should phrase answers is set by retrieval rules outside the product code: the repository `CLAUDE.md` asks that LOW-confidence results be noted and that an empty result be reported as "no project-specific local content was available"; the rag Claude Code plugin installs its own retrieval rule into user `CLAUDE.md` files.
 
 ## Related
 
@@ -49,5 +47,6 @@ The MCP server and the admin panel both surface the confidence band alongside th
 
 ## Code paths
 
-- `src/ragtools/retrieval/searcher.py` — threshold filtering.
-- `src/ragtools/retrieval/formatter.py` — band assignment and rendering.
+- `src/ragtools/retrieval/searcher.py` — threshold passed to Qdrant; `_score_to_confidence` assigns the band.
+- `src/ragtools/retrieval/formatter.py` — rendering, overall `HIGH/MODERATE/LOW CONFIDENCE` header, bands for reranked scores.
+- `src/ragtools/retrieval/rerank.py` — priority bonus for project-context search.

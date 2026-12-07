@@ -3,31 +3,31 @@
 | | |
 |---|---|
 | **Owner** | TBD (proposed: docs lead) |
-| **Last validated against version** | 2.5.2 |
-| **Last reviewed** | 2026-04-19 |
+| **Last validated against version** | 3.5.3 |
+| **Last reviewed** | 2026-12-07 |
 | **Status** | Active |
 
 This page defines how to write Markdown that the ragtools chunker will turn into high-value chunks. Every rule below is grounded in the actual implementation; file:line references point to the code that enforces the behaviour.
 
-If you're an agent writing `.md` from inside Claude Code, the [`rag-plugin` v0.7.0+ `markdown-authoring` skill](#how-the-plugin-automates-this) auto-loads this standard for you. Humans writing by hand follow the same rules and run `/rag:md-rag-enhance` before committing.
+If you're an agent writing `.md` that a ragtools project will index from inside Claude Code, the [`rag-plugin` v0.7.0+ `markdown-authoring` skill](#how-the-plugin-automates-this) loads this standard for you. Humans writing by hand follow the same rules and run `/rag:md-rag-enhance` before committing.
 
 ---
 
 ## Why this matters (one paragraph)
 
-The ragtools chunker splits files at `#`…`######` headings, prepends the full heading chain to every chunk before embedding, and stores `raw_text` (without the heading prefix) in the Qdrant payload (`src/ragtools/chunking/markdown.py:43-80, 255-258`). The embedder is `all-MiniLM-L6-v2` with a **256-token** input window (`src/ragtools/embedding/encoder.py`). The MCP result formatter only shows the **deepest** heading as `project/file.md > Heading` (`src/ragtools/retrieval/formatter.py:78-83`). These three facts dictate every rule below.
+The ragtools chunker splits files at `#`…`######` headings, prepends the full heading chain to every chunk before embedding, and stores the raw section text (without the heading prefix) in the Qdrant payload's `text` field (`src/ragtools/chunking/markdown.py:43-80, 255-258`; payload `src/ragtools/indexing/indexer.py:129`). Sections are sized with a word-count estimate of 1.33 tokens per word (`src/ragtools/chunking/metadata.py:24-31`) against `chunk_size = 400`, so a section stays whole up to about 300 words. The embedder is `all-MiniLM-L6-v2`, whose model config sets a **256-token** input window (`max_seq_length: 256` in the model's `sentence_bert_config.json`; ragtools does not override it); text past the window does not influence the vector. The MCP result formatter (compact mode) only shows the **deepest** heading as `project/file.md:Lstart-end > Heading` (`src/ragtools/retrieval/formatter.py:136-138`). These facts dictate every rule below. (This page covers documentation files; source code and config files go through separate chunkers in `src/ragtools/chunking/dispatch.py`.)
 
 ---
 
 ## The 8 hard rules
 
 1. **Never put knowledge before the first heading.** Content before the first `#`/`##` becomes an anchor-less chunk with an empty heading chain. Always open with `# Title` (or `## Title` if the file is a subsection of a larger doc). (`markdown.py:110-113`)
-2. **Target 150–250 words per leaf section.** The whole section becomes one chunk and fits comfortably inside the 256-token embedding window.
-3. **Hard cap: ~300 words per `###` section.** Past that, the paragraph splitter fires and the tail becomes a chunk that shares the heading with the head but covers an unrelated topic — classic mixed-topic noise. (`markdown.py:148-196`)
+2. **Target 150–250 words per leaf section.** The whole section becomes one chunk. Only roughly the first 190 words (256 tokens at the chunker's 1.33 tokens/word estimate, minus the heading prefix) reach the embedding window, so put the section's key terms early.
+3. **Hard cap: ~300 words per `###` section.** Past that (400 estimated tokens), the paragraph splitter fires and the tail becomes a chunk that shares the heading with the head but covers an unrelated topic — classic mixed-topic noise. (`markdown.py:148-196`)
 4. **Separate every paragraph with a blank line.** The splitter falls back to sentence-level chunking when there are no `\n\n` boundaries; sentence-split chunks are the weakest kind. (`markdown.py:199-241`)
 5. **Headings are keyword-rich and specific.** `## Configuring the chunk overlap` beats `## Configuration`. The heading is **prepended to every chunk's embedding** — it's the biggest single lever you have. (`markdown.py:255-258`)
 6. **One idea per heading.** If a section covers two topics, split it into two sibling headings. Mixed-topic chunks are the number-one retrieval killer.
-7. **Leaf headings must be unique within the file.** The MCP formatter shows only the deepest heading; two sections both called `### Usage` appear identically in search results. (`formatter.py:78-83`)
+7. **Leaf headings must be unique within the file.** The MCP formatter shows only the deepest heading; two sections both called `### Usage` appear identically in search results apart from their line span. (`formatter.py:136-138`)
 8. **Do not rely on YAML frontmatter for retrieval.** Frontmatter is stripped by `extract_frontmatter` and never embedded or stored. Put tags/keywords in the body. (`src/ragtools/chunking/metadata.py:9-21`)
 
 ---
@@ -146,11 +146,11 @@ Every template produces 3–6 clean heading-anchored chunks in the 150–250-wor
 | Long intro before any heading | Anchor-less chunk; empty heading chain in search results. |
 | One giant `##` covering many topics | Paragraph splitter creates chunks that share a heading but cover different ideas. |
 | Vague headings (`Overview`, `Notes`, `Details`) | Dilutes the primary embedding signal prepended to every chunk. |
-| 100-line code blocks with no surrounding prose | Counts as a single paragraph; when oversize, the sentence splitter mangles it. |
+| 100-line code blocks with no surrounding prose | Counts as a single paragraph (unless it contains blank lines); when oversize, the sentence splitter mangles it. |
 | 20-row tables | Same as above — single paragraph; splits strand rows across chunks. |
 | Semantic info in YAML frontmatter | Stripped, never searchable. |
 | Identical leaf headings across files (`### Usage` everywhere) | MCP output gives agents no way to distinguish sources. |
-| Duplicate file versions without first-heading differentiation | `formatter.py` dedup drops one silently. |
+| Versioned copies (`x.md`, `x_v2.md`) with an identical heading chain | `formatter.py` dedup (`_deduplicate`) keeps only the highest-scoring copy of each section, silently. |
 | Pseudo-headings (bold instead of `##`) | Regex doesn't match; no chunk boundary. |
 
 ---
@@ -177,21 +177,22 @@ The [rag-plugin](Development-SOPs-Plugins-Add-a-New-Plugin) v0.7.0+ ships two la
 
 ### `markdown-authoring` skill — prevents bad Markdown at source
 
-Auto-activates whenever Claude Code is asked to create a `.md` file (README, runbook, SOP, architecture page, reference, concept page). The skill loads:
+Activates when Claude Code writes or restructures Markdown that a ragtools knowledge base will index (the target folder belongs to a ragtools project, or the user says the page is going into their RAG index). It does not activate for ordinary READMEs or docs with no ragtools index behind them. The skill loads (as of rag-plugin 0.22.1):
 
 - `references/rag-md-guidelines.md` — the full 359-line standard this page summarises
 - `references/page-templates.md` — the 5 templates above as copy-paste scaffolds
-- `references/examples.md` — before/after examples
+- `references/anti-patterns.md` — anti-patterns with fixes
 
 Generated Markdown is chunk-optimal from line 1. No rewrite needed.
 
 ### `/rag:md-rag-enhance` command — safely improves existing Markdown
 
-Enhances Markdown already on disk. Three invocations:
+Enhances Markdown already on disk. It runs only when a user types it. Five invocations:
 
 | Command | Scope |
 |---|---|
-| `/rag:md-rag-enhance` | Every `.md` in the current project |
+| `/rag:md-rag-enhance` | Every `.md` under the current directory (recursive, 500-file cap) — previews first and asks before writing |
+| `/rag:md-rag-enhance --dry-run` | Report what would change; write nothing |
 | `/rag:md-rag-enhance path/to/file.md` | One file |
 | `/rag:md-rag-enhance --verbose` | Full per-file report |
 | `/rag:md-rag-enhance --no-backup` | Skip the `.bak-pre-md-rag-enhance` sibling (for git-clean working trees) |
@@ -248,4 +249,5 @@ See also: [Documentation Standards](Standards-and-Governance-Documentation-Stand
 
 | Date | Version | Change |
 |---|---|---|
+| 2026-12-07 | 3.5.3 | Revalidated: payload field is `text`; 256-token window comes from the model config; formatter line refs and dedup rule updated; plugin skill trigger, reference files and command forms updated to rag-plugin 0.22.1. |
 | 2026-04-19 | 2.5.2 | Initial page. Documents the 8 hard rules, 5 page templates, anti-patterns, and the `rag-plugin` v0.7.0 automation layer. |

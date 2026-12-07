@@ -3,8 +3,8 @@
 | | |
 |---|---|
 | **Owner** | TBD (proposed: docs lead) |
-| **Last validated against version** | 2.5.2 |
-| **Last reviewed** | 2026-04-19 |
+| **Last validated against version** | 3.5.3 |
+| **Last reviewed** | 2026-12-07 |
 | **Status** | Active (replaces the Phase 1 stub) |
 
 ## Source of truth
@@ -78,16 +78,16 @@ This keeps the sidebar complete and makes gaps auditable.
 
 ## Freshness rule
 
-Every SOP, Runbook, and Architecture page must be re-validated end-to-end against a new version at least once per minor release. `.github/workflows/docs-freshness.yml` runs monthly (and on demand via workflow dispatch) — it flags pages whose `Last validated against version` lags the current `pyproject.toml` version by more than `N` minor versions (default `N = 1`).
+Every SOP, Runbook, and Architecture page must be re-validated end-to-end against a new version at least once per minor release. `.github/workflows/docs-freshness.yml` runs monthly (06:00 UTC on the 1st), on demand via workflow dispatch, and on a push that changes the workflow itself — it flags pages whose `Last validated against version` has a different major version, or lags the current `pyproject.toml` version by more than `N` minor versions (default `N = 1`). It reports only; it blocks nothing.
 
 ### Freshness audit flow
 
 ```mermaid
 flowchart TD
     Sched([Monthly schedule<br/>or workflow_dispatch]) --> Read[Read pyproject.toml version]
-    Read --> Scan[Scan docs/wiki-src/*.md]
+    Read --> Scan[Scan docs/wiki-src/**/*.md]
     Scan --> Loop{For each page}
-    Loop --> Skip1{Template<br/>or _Sidebar/_Footer?}
+    Loop --> Skip1{Templates/<br/>or _Sidebar/_Footer?}
     Skip1 -- yes --> Loop
     Skip1 -- no --> Meta{Has<br/>Last validated?}
     Meta -- no, Status=BLOCKED/STUB --> Loop
@@ -114,7 +114,7 @@ After re-validation, bump the `Last validated against version` in the page's met
 
 | Change | Wiki action |
 |---|---|
-| New CLI command | Update `Reference/CLI` (Phase-7 area) + possibly an Operational SOP. |
+| New CLI command | Update `Reference/CLI` (Phase-7 area; the page is not yet authored — `src/ragtools/cli.py` is the current reference) + possibly an Operational SOP. |
 | New HTTP endpoint | Update `Reference/HTTP-API` in the same PR. |
 | New MCP tool | Update `Reference/MCP-Tools` in the same PR. |
 | New failure class / runbook | Add a Runbook and route it from `Reference/Known-Failure-Codes`. |
@@ -134,18 +134,18 @@ After re-validation, bump the `Last validated against version` in the page's met
 Every page in this wiki is also content that gets chunked, embedded, and retrieved by the ragtools MCP server. How you write matters for search quality.
 
 - Follow [Markdown for RAG](Standards-and-Governance-Markdown-for-RAG) — 8 hard rules derived from `src/ragtools/chunking/markdown.py`.
-- When authoring via Claude Code, the `rag-plugin` v0.7.0+ `markdown-authoring` skill auto-activates and enforces the standard.
+- When authoring via Claude Code, the `rag-plugin` (v0.7.0+) `markdown-authoring` skill activates for Markdown that a ragtools project will index and applies the standard.
 - For existing files, run `/rag:md-rag-enhance` to auto-fix the 100 %-safe issues (bold-as-heading, blank-line hygiene) and report the rest.
 - One-line heuristic: **one idea per heading, 150–250 words per leaf section, keyword-rich heading names, no knowledge before the first `#`**.
 
 ## PR process for wiki-src edits
 
-1. Branch off `main`.
+1. Branch off `master`.
 2. Edit `docs/wiki-src/**` with the conventions on this page.
 3. Run `scripts/publish_wiki.ps1 -DryRun` locally to confirm the slug transforms are clean.
-4. Open a PR. CI runs `publish-wiki.yml` in dry-run mode (Phase 1-9 state) or in publish mode (Phase 10 state).
+4. Open a PR. `publish-wiki.yml` does not run on pull requests; it can be run by hand (`workflow_dispatch` with `dry_run=true`) to validate without publishing.
 5. Reviewer per the ownership model above.
-6. Merge → publish (once Phase 10 activates the publish workflow).
+6. Merge → `publish-wiki.yml` runs on the push to `master` (paths `docs/wiki-src/**`, the workflow, `scripts/publish_wiki.ps1`), validates, and pushes to `<repo>.wiki.git`.
 
 ## Related
 
