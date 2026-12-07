@@ -17,13 +17,19 @@ A **single** MCP server with per-tool access control. Three tool tiers:
         get_config, get_ignore_rules, get_paths, system_health,
         list_indexed_paths
 
-  Optional project-inspection tools — default OFF (5):
+  Optional project-inspection tools — default ON (5):
       - project_status, project_summary, list_project_files,
         get_project_ignore_rules, preview_ignore_effect
 
-  Optional project-scoped writes — default ON, guarded (5):
-      - run_index, reindex_project, add_project, add_project_ignore_rule,
-        remove_project_ignore_rule
+  Optional project-scoped writes — default ON, guarded (6):
+      - run_index, reindex_project, add_project, set_project_mode,
+        add_project_ignore_rule, remove_project_ignore_rule
+
+  Optional shared-dependency tools — default ON (4):
+      - list_dependencies, add_dependency, set_project_dependencies,
+        remove_dependency
+
+  Defaults live in ``config.Settings.mcp_tools``.
 
 Disabled tools are NEVER registered — invisible to the agent, zero token
 cost, zero distraction.

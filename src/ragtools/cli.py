@@ -991,9 +991,10 @@ def selfcheck(
 def serve():
     """Start the MCP server for Claude CLI integration.
 
-    Exposes 3 core tools always (search_knowledge_base, list_projects,
-    index_status) plus any optional diagnostic tools the user has granted
-    access to in the admin panel's MCP Tool Access card.
+    Exposes 6 core tools always (search_knowledge_base, search_project_context,
+    find_definition, secret_audit, list_projects, index_status) plus the
+    optional tools enabled in ``mcp_tools`` (the admin panel's MCP Tool Access
+    card).
     """
     from ragtools.integration.mcp_server import main as mcp_main
     err_console = Console(stderr=True)

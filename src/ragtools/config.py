@@ -562,7 +562,8 @@ class Settings(BaseSettings):
     events_keep: int = 20000
 
     # Per-tool access control for the MCP server.
-    # Core tools (search_knowledge_base, list_projects, index_status) are always
+    # Core tools (search_knowledge_base, search_project_context, find_definition,
+    # secret_audit, list_projects, index_status) are always
     # registered regardless of this dict — they define the product. Optional
     # tools split by tier:
     #   - Project tools (inspection + maintenance) default ON — this is the

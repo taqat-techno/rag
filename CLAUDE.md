@@ -136,7 +136,9 @@ engine: a pinned native `qdrant.exe` that ragtools itself starts and owns on
 - **Source code** (`chunking/code.py`) — code-aware: Python via stdlib `ast` (classes, methods, functions, decorators, imports, constants, docstrings); brace languages (js/ts/java/go/cs/php/css/scss) via a brace-depth scanner; SQL by statement; shell/html generic. **Whole functions/classes are kept in one chunk** — only a single unit larger than `chunk_size` is split, signature-prefixed.
 - **Config/data** (`chunking/config_files.py`) — structure-aware: JSON/package.json by top-level key, YAML by top-level key, TOML/INI by `[section]`, others by line packing.
 - **chunk_size=400 tokens, chunk_overlap=100 tokens**
-- **Prepend context header** (`language file_name > symbol/heading path`) to chunk text before embedding; **store raw text** in payload for display.
+- **Prepend a context header** to chunk text before embedding — code and config
+  chunks get `language file_name > symbol path` (`chunking/common.py`), Markdown
+  chunks get the heading path only (`chunking/markdown.py`); **store raw text** in payload for display.
 - **Per-chunk metadata** stored in the Qdrant payload: `file_name`, `extension`, `language`, `chunk_type` (code|comment|config|documentation), `module` (project name), `class_name`, `function_name`, `symbols`, `imports`, `exports` (public symbols the chunk defines), `signature` (declaration line of the primary function/class).
 - **Language parsers are pluggable** — `chunking/code.register_language(language, extractor)` adds a language without editing `chunk_code_file`. Built-ins: Python (`ast`), brace scanner (js/ts/java/go/cs/php/css/scss/rust/kotlin/scala/swift/c/cpp), SQL; unregistered → generic.
 - **Deterministic chunk IDs** — `sha256(project_id::file_path::chunk_index)` formatted as UUID (shared helper `chunking/common.make_chunk_id`).
@@ -148,7 +150,9 @@ engine: a pinned native `qdrant.exe` that ragtools itself starts and owns on
 - **top_k=10** default
 
 ### Integration
-- **MCP server** for Claude CLI — exposes `search_knowledge_base`, `list_projects`, `index_status` tools
+- **MCP server** for Claude CLI — 6 core tools (`search_knowledge_base`,
+  `search_project_context`, `find_definition`, `secret_audit`, `list_projects`,
+  `index_status`) plus optional tools gated by `mcp_tools` (see below)
 - **Single-process constraint** — do not run indexer/watcher and MCP server simultaneously on the same Qdrant data directory
 
 ### Ignore Rules (Phase 1+)
@@ -162,42 +166,54 @@ engine: a pinned native `qdrant.exe` that ragtools itself starts and owns on
 Full decisions in `docs/decisions.md`. Key constraints:
 
 - **Single-process model** — the service process is the sole Qdrant owner. Watcher runs as a daemon thread. Encoder shared with `threading.RLock`.
-- **CLI dual-mode** — commands probe `localhost:21420/health` (1s timeout). If service responds, forward via HTTP. If not, fall back to direct Qdrant access (current behavior).
-- **MCP proxy mode** — MCP server probes service at startup. If available, becomes a thin HTTP proxy (instant startup). Otherwise falls back to direct mode (current 5-10s startup).
+- **CLI dual-mode** — commands probe the service's `/health` (1s timeout). If it
+  responds, forward via HTTP. Read commands fall back to direct access with the
+  embedded backend only; `rag index` and `rag watch` require the service, and
+  `rag rebuild` falls back only on `embedded`.
+- **MCP modes** — the MCP server answers the handshake at once and does no I/O
+  at startup. The first tool call probes the service (1s): `proxy` if it
+  answers; otherwise `direct` (embedded backend only, loads the model) or
+  `service_down` (managed/external — says to start the service and re-probes
+  every 2 s, so no restart is needed).
 - **Config resolution** — `RAG_CONFIG_PATH` env > `%LOCALAPPDATA%\RAGTools\config.toml` > `./ragtools.toml`. Env vars always override config file. TOML format.
 - **Data directory** — dev: `./data/` (current). Installed: `%LOCALAPPDATA%\RAGTools\`. Detected automatically.
-- **Service port** — `127.0.0.1:21420`, localhost-only, no auth. A request whose `Host` is not a loopback name, or a write carrying a foreign `Origin`, is refused before any route runs (`service/hostcheck.py`); `allowed_hosts` adds names. The routes and fields external clients read are a contract: `tests/test_http_contract_v1.py`, additive-only within major version 3.
-- **Logging** — service mode: `SafeRotatingFileHandler` (`service/logfiles.py`) at `{data_dir}/data/logs/service.log` (alongside Qdrant under `data/`; packaged: `%LOCALAPPDATA%\RAGTools\data\logs\service.log`), 10MB, 3 backups. **One writer only**: the supervisor's and the service child's raw stdout/stderr go to `service.stdout.log`, rotated at start. The engine's `qdrant.log` rotates only at engine start (5 backups) and drops actix's per-request access log via its `log_level` filter.
+- **Service port** — `127.0.0.1:21420` installed, `21421` from source
+  (`config._default_service_port`), localhost-only, no auth. A request whose `Host` is not a loopback name, or a write carrying a foreign `Origin`, is refused before any route runs (`service/hostcheck.py`); `allowed_hosts` adds names. The routes and fields external clients read are a contract: `tests/test_http_contract_v1.py`, additive-only within major version 3.
+- **Logging** — service mode: `SafeRotatingFileHandler` (`service/logfiles.py`) at `{data_dir}/logs/service.log` (`data_dir` already ends in `data`; packaged: `%LOCALAPPDATA%\RAGTools\data\logs\service.log`), 10MB, 3 backups. **One writer only**: the supervisor's and the service child's raw stdout/stderr go to `service.stdout.log`, rotated at start. The engine's `qdrant.log` rotates only at engine start (5 backups) and drops actix's per-request access log via its `log_level` filter.
 - **Startup** — Task Scheduler (Phase 5), not Startup Folder or Windows Service.
 
 ## Data Pipeline
 
 ```
-Scanner (scanner.py)           — discovers projects (each subdir of content_root = project_id)
-  → discover_markdown_files    — rglob("*.md"), skips SKIP_DIRS (.git, node_modules, .venv, etc.)
-Chunker (chunking/markdown.py) — splits by heading boundaries → paragraph → sentence fallback
+Scanner (scanner.py)           — scan_configured_projects: the [[projects]] in config,
+                                 filtered by mode, ignore rules, secrets, dependencies
+Chunker (chunking/dispatch.py) — chunk_file routes to markdown / code / config chunkers
 Encoder (embedding/encoder.py) — SentenceTransformer, encodes chunk.text (heading-enriched)
-Indexer (indexing/indexer.py)   — upserts PointStruct to Qdrant, tracks state in SQLite
-Searcher (retrieval/searcher.py) — query_points with optional project_id filter
+Owner (service/owner.py)       — windows of files → encode → upsert into the router's
+                                 collection; state in SQLite after the vectors land
+Searcher (retrieval/searcher.py) — query_points over the collection(s) the scope allows
 Formatter (retrieval/formatter.py) — formats results with confidence labels and source attribution
 ```
 
-**Project discovery convention:** each immediate subdirectory of `content_root` becomes a `project_id`. Directories starting with `.` or `_` are skipped.
+**Projects are explicit `[[projects]]` entries** (id + path + mode). The legacy
+convention — each immediate subdirectory of `content_root` is a project — survives
+only in `scanner.discover_projects` / `indexer.run_full_index`, used by the offline
+`rag rebuild` path.
 
 ## Key Commands
 
 ```bash
 pip install -e ".[dev]"           # Install with test dependencies
-rag index .                       # Incremental index (skips unchanged)
-rag index --full .                # Force full re-index
-rag index --project my_proj .     # Index single project
+rag index                         # Incremental index of the configured projects (needs the service)
+rag index --full                  # Force full re-index
+rag index --project my_proj       # Index single project
 rag search "query"                # Search knowledge base
 rag search "query" -p my_proj -k 5  # Filter by project, limit results
 rag status                        # Show collection stats
 rag doctor                        # Health check
 rag rebuild                       # Drop everything, re-index from scratch
 rag projects                      # List indexed projects with counts
-rag watch .                       # Auto-index on .md changes (Ctrl+C to stop)
+rag watch                         # Start the service's watcher (needs the service)
 rag serve                         # Start the MCP server (core + user-enabled optional tools)
 rag version                       # Show version
 rag selfcheck                     # Verify the INSTALLATION (version, autostart targets, stray processes)
@@ -409,8 +425,9 @@ the agent doesn't call them for content queries.
 
 ### Constraint
 
-Do not run `rag index` while Claude CLI is using the MCP server — Qdrant local mode
-only allows one process at a time.
+With the embedded backend only one process may open the store. `rag index` and
+`rag watch` always go through the service, so this matters only for the offline
+paths (`rag rebuild` with the service stopped, MCP `direct` mode).
 
 ## Configuration
 
