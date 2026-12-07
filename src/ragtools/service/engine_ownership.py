@@ -31,11 +31,10 @@ failing means "not mine":
 4. **The executable matches.** BEST EFFORT. That PID's image must be the binary
    we launched.
 
-**3 and 4 need ``psutil``, which this project does not declare as a dependency**
-— five modules already import it opportunistically and degrade when it is
-absent, and a packaged bundle generally has none. Saying "four proofs" without
-that sentence would describe a boundary the shipped product does not have. What
-the shipped product does have is 1 and 2, and they are the two that close the
+**3 and 4 need ``psutil``**, declared in ``pyproject.toml`` since 3.3.0 and
+bundled since. It was undeclared through 3.2.0, so whether 3 and 4 existed
+depended on what the build environment happened to contain; the code still
+degrades to 1 and 2 when the import fails. What every build has is 1 and 2, and they are the two that close the
 incident: a dead child is refused outright, and an engine that is not ours
 cannot authenticate us. 3 and 4 turn a later refusal into an earlier, clearer
 one when they are available.

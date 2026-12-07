@@ -4,8 +4,11 @@ Architecture
 ------------
 A **single** MCP server with per-tool access control. Three tool tiers:
 
-  Core tools — always registered (3):
+  Core tools — always registered (6):
       - search_knowledge_base   — retrieve content from the local KB
+      - search_project_context  — codebase-first layered retrieval
+      - find_definition         — likely definition sites for a symbol
+      - secret_audit            — secret findings in indexed content (needs the service)
       - list_projects           — enumerate indexed project IDs
       - index_status            — basic "is the KB ready?" check
 

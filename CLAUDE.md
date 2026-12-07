@@ -7,7 +7,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Local-first RAG system over documentation, with **opt-in** source-code and config indexing. Claude CLI searches a local Qdrant knowledge base first, then completes answers using its own reasoning. **By default only Markdown / README / text is indexed** (preserving the pre-2.6 documentation-only behavior so upgrades don't balloon the index). Set `index_source_code=True` (`RAG_INDEX_SOURCE_CODE=1`) to also index source files (`.py .js .ts .tsx .jsx .java .go .cs .php .html .css .scss .sql .sh`) and config/data (`.json .yaml .yml .xml .toml .ini`, `Dockerfile`, `requirements.txt`, `pyproject.toml`, `package.json`). **Secret-bearing files (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `credentials*`, `.aws/`, ...) are never indexed**, regardless of the setting.
 
 **Stack:** Python 3.12 / Qdrant local mode / Sentence Transformers / Claude CLI (MCP)
-**No Docker. No cloud. No containers.**
+**No Docker. No cloud. No containers.** The one server process is the managed
+engine: a pinned native `qdrant.exe` that ragtools itself starts and owns on
+127.0.0.1 (see Storage below). It is not a server the user installs or runs.
 **Evolving into:** long-running local service + web admin panel + Windows startup integration
 
 ## Architecture Decisions (Non-Negotiable)
@@ -24,10 +26,15 @@ Local-first RAG system over documentation, with **opt-in** source-code and confi
   store built to the previous layout. Writers migrate (service, CLI,
   supervisor); read paths do not, which is safe only because migration is
   behaviour-preserving.
-- **Migration never changes an existing install's collection layout.** Switching
-  layout forces a full re-index of every file at first boot; it is offered via
-  `rag storage strategy`, never imposed. A config with no projects adopts
-  `per_project` because there is nothing to re-index.
+- **Migration preserves an explicit storage choice and upgrades an implicit
+  one** (`upgrade/migrate.py`, `migrate_config`). A legacy config that never
+  set `storage_backend` / `collection_strategy` did not choose `embedded` +
+  `shared`; those keys did not exist yet. Such a config is migrated to the
+  recommended `managed` + `per_project` (embedded where the engine binary is
+  absent; the layout still moves), recorded under `[migration].adopted`, and
+  re-indexed once while the previous index stays queryable. A value the file
+  states, including an explicit `embedded` or `shared`, is never changed;
+  switching it is `rag storage backend|strategy`.
 - **A clean install writes the canonical v3 config** (`upgrade.migrate.canonical_document`)
   — version, engine and layout all stated explicitly, so the file says what the
   product is doing rather than relying on code defaults.
@@ -41,7 +48,9 @@ Local-first RAG system over documentation, with **opt-in** source-code and confi
   and refuses while the new layout is still empty.
 
 ### Storage
-- **`storage_backend`** selects the engine: `embedded` (default) | `managed` | `external`.
+- **`storage_backend`** selects the engine: `embedded` | `managed` | `external`.
+  `embedded` is the code default when the key is absent at runtime; a clean
+  install and a migrated legacy config both write `managed` explicitly.
   - `embedded` — `QdrantClient(path=...)`. An in-process **pure-Python** engine:
     brute-force scan (no HNSW), payload indexes are a silent no-op, snapshots
     raise, one exclusive process lock. Qdrant's own guidance caps it at ~20,000
@@ -90,12 +99,15 @@ Local-first RAG system over documentation, with **opt-in** source-code and confi
   `stdout=` inherits, and under the windowed launcher (`ragw.exe`, GUI subsystem,
   no console) CPython creates a pipe, gives the child the write end and closes
   the read end — so every write the engine makes fails with `ERROR_BROKEN_PIPE`
-  for its whole life. Output goes to `data/logs/qdrant.log` (10 MB × 3, rotated
-  at start) or to `DEVNULL` with the reason on `/health`. Never to inheritance.
+  for its whole life. Output goes to `data/logs/qdrant.log` (rotated only at
+  engine start, one file per engine life, 5 backups) or to `DEVNULL` with the
+  reason on `/health`. Never to inheritance.
 - **One canonical managed instance per machine.** A deliberate secondary must
   declare itself twice — non-default `qdrant_http_port`/`qdrant_grpc_port` AND an
   explicit `instance_id`. Either alone is an accident waiting to be adopted.
-- **`collection_strategy`** selects the layout: `shared` (default) | `per_project`.
+- **`collection_strategy`** selects the layout: `shared` | `per_project`.
+  `shared` is the code default when the key is absent at runtime; a clean
+  install and a migrated legacy config both write `per_project` explicitly.
   - `shared` — one collection named `markdown_kb`, project isolation by payload
     filter (`project_id` on every point). The v2 model, unchanged.
   - `per_project` — one collection per project, named from the project's
@@ -289,7 +301,9 @@ python scripts/eval_retrieval.py --questions tests/fixtures/eval_questions.json 
   was removed: it silently lacked state tracking, incremental runs, delete
   detection, progress/cancellation, and secret redaction.)
 - Do NOT change the embedding model without planning a full rebuild
-- Do NOT suggest Docker, containers, server-mode Qdrant, cloud services, or hosted solutions
+- Do NOT suggest Docker, containers, cloud services, hosted solutions, or a Qdrant
+  server the user must install and run. The managed engine (`storage_backend =
+  "managed"`), which ragtools supervises itself, is the supported server mode.
 - Do NOT add cross-encoder reranking, hybrid search, or SPLADE — these are post-MVP. (The lightweight **priority reranker** in `retrieval/rerank.py` is allowed — it only adds a small additive bonus by `chunk_type`; it does not re-embed or call a second model.)
 - Do NOT open the Qdrant data directory from multiple processes — the service is the sole owner (see `docs/decisions.md` Decision 1)
 - Do NOT use React, npm, or any JS build step for the admin panel — htmx + Jinja2 only (see `docs/decisions.md` Decision 6)
@@ -322,9 +336,10 @@ implement, create endpoint, add API, modify workflow, extend module, enhance
 system, architecture review, refactor, bug fix, API modification* — call
 `search_project_context` (or `search_knowledge_base`) BEFORE generating an
 answer. Detection logic lives in `retrieval/feature_intent.py`
-(`detect_dev_intent`). The detector is **load-bearing**: when the query is a dev
-request it selects the codebase-first strategy; otherwise the tool falls back to
-a flat semantic search (no code-first bias).
+(`detect_dev_intent`). **Both production callers bypass it**: the MCP tool
+`search_project_context` and `/api/dev-search` pass `force_dev=True`, so they
+are always codebase-first. The detector decides the strategy only for a direct
+caller of `retrieval/dev_pipeline.py` that leaves `force_dev` False.
 
 **Discovery, not navigation:** `search_project_context` is **semantic
 discovery** — it finds *where* relevant code/docs likely live and *what
