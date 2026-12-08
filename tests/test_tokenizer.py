@@ -62,9 +62,19 @@ class TestTorchFree:
 
     def test_negative_control_the_check_detects_torch(self):
         """The check above is only worth something if it can fail: importing
-        the encoder (which imports sentence-transformers) must be flagged."""
-        heavy = _heavy_modules_after(["ragtools.embedding.encoder"], exercise=False)
+        sentence-transformers must be flagged.
+
+        This used to import ``ragtools.embedding.encoder`` as the control. Since
+        the ONNX runtime landed, that module imports ``SentenceTransformer``
+        lazily, so it no longer pulls torch in — which is the point of that
+        change, and is asserted below so the control cannot quietly go vacuous.
+        """
+        heavy = _heavy_modules_after(["sentence_transformers"], exercise=False)
         assert "sentence_transformers" in heavy and "torch" in heavy
+
+    def test_importing_the_encoder_module_does_not_import_torch(self):
+        heavy = _heavy_modules_after(["ragtools.embedding.encoder"], exercise=False)
+        assert heavy == [], f"importing the encoder module pulled in {heavy}"
 
 
 class TestCounter:
