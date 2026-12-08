@@ -186,6 +186,31 @@ def test_uninstall_records_the_opt_out(cli, monkeypatch):
     assert _read_toml(cli._test_config_path)["startup"]["enabled"] is False
 
 
+def test_uninstall_keep_config_leaves_the_config_untouched(cli, monkeypatch):
+    """The uninstaller removes the task with --keep-config: removing the product
+    is not choosing "autostart off", and a silent uninstall must leave
+    config.toml byte-for-byte as it was (scripts/verify_real_uninstall.py)."""
+    import ragtools.service.startup as startup
+    monkeypatch.setattr(startup, "adapter", lambda: _Adapter())
+    cli._test_config_path.write_text('version = 3\n\n[startup]\ndelay = 30\n', encoding="utf-8")
+    before = cli._test_config_path.read_bytes()
+
+    result = CliRunner().invoke(cli.app, ["service", "uninstall", "--keep-config"])
+
+    assert result.exit_code == 0, result.output
+    assert cli._test_config_path.read_bytes() == before
+
+
+def test_the_uninstaller_does_not_record_an_autostart_choice():
+    from pathlib import Path
+    iss = (Path(__file__).resolve().parents[1] / "installer.iss").read_text(encoding="utf-8")
+    section = iss[iss.index("[UninstallRun]"):]
+    section = section[:section.index("\n[", 1)]
+    lines = [l for l in section.splitlines() if "service uninstall" in l and not l.lstrip().startswith(";")]
+    assert lines, "the uninstaller no longer removes the service task"
+    assert all("--keep-config" in l for l in lines), lines
+
+
 def test_config_maps_startup_enabled_tri_state(tmp_path):
     from ragtools.config import _load_toml
 
