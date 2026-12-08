@@ -40,10 +40,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ragtools.chunking.budget import Budget, _cut_counted, finalize_chunks, pack
-from ragtools.chunking.common import HEADER_SEP, build_chunk, chunk_header
+from ragtools.chunking.common import HEADER_SEP, build_chunk, chunk_header, redact_keep_lines
 from ragtools.chunking.languages import CODE, COMMENT
 from ragtools.models import Chunk
-from ragtools.secret_scan import redact_text
 
 #: Marks a continuation piece of a split unit, after the repeated signature.
 _CONT_MARK = "# ... (continued)"
@@ -121,17 +120,26 @@ def chunk_code_file(
     """
     budget = budget or Budget(chunk_size, chunk_overlap)
     module = module or project_id
-    source = file_path.read_text(encoding="utf-8", errors="replace")
+    original = file_path.read_text(encoding="utf-8", errors="replace")
     # Redact the WHOLE source before any split. The indexer redacts each chunk
     # too, but a rule can only match text that is in one chunk: a PEM block
     # (BEGIN..END) or a key = value pair cut across a boundary would pass it.
     # Real-token sizing splits far more often than the old estimate did.
-    source = redact_text(source)
+    # The line count is preserved, so line N here is line N of the file.
+    source = redact_keep_lines(original)
     if not source.strip():
         return []
 
     extractor = _LANGUAGE_EXTRACTORS.get(language)
-    units = extractor(source, language) if extractor else _extract_generic_units(source)
+    if extractor is _python_extractor:
+        # A redaction can make valid Python unparseable (``token = abc123...``
+        # becomes ``token = ***REDACTED:...***``); structure then comes from
+        # the original source, text from the redacted lines.
+        units = _extract_python_units(source, parse_source=original)
+    elif extractor:
+        units = extractor(source, language)
+    else:
+        units = _extract_generic_units(source)
 
     if not units:
         units = _extract_generic_units(source)
@@ -154,17 +162,31 @@ def chunk_code_file(
 # ---------------------------------------------------------------------------
 
 
-def _extract_python_units(source: str) -> list[CodeUnit]:
+def _extract_python_units(source: str, parse_source: str | None = None) -> list[CodeUnit]:
+    """Units of ``source``. ``parse_source`` — the same file before redaction,
+    with the same line count — is parsed instead when ``source`` does not parse;
+    every unit's TEXT is still taken from ``source``'s lines."""
+    from_original = False
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        return _extract_generic_units(source)
+        if parse_source is None or len(parse_source.splitlines()) != len(source.splitlines()):
+            return _extract_generic_units(source)
+        try:
+            tree = ast.parse(parse_source)
+        except SyntaxError:
+            return _extract_generic_units(source)
+        from_original = True
 
     lines = source.splitlines()
     units: list[CodeUnit] = []
 
     # Module docstring → comment unit.
     docstring = ast.get_docstring(tree)
+    if docstring and from_original:
+        from ragtools.secret_scan import redact_text
+
+        docstring = redact_text(docstring)  # the AST holds the unredacted value
     if docstring:
         units.append(CodeUnit(text=docstring, kind="comment", chunk_type=COMMENT))
 

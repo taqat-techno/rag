@@ -364,6 +364,89 @@ class TestSecretsAreRedactedBeforeSplitting:
         assert not any(secret in c.text for c in chunks)
 
 
+class TestRedactionKeepsStructure:
+    """Whole-source redaction must not move line numbers (chunks cite
+    file:line) or turn parseable source into a generic-chunker fallback."""
+
+    def _pem_above_function(self, pem: str) -> str:
+        return (f'KEY = """\n{pem}\n"""\n\n\n'
+                "def target(a, b):\n    return a + b\n\n\n"
+                "def second():\n    return 2\n")
+
+    @pytest.mark.parametrize("size", ["small", "large"])
+    def test_function_below_a_pem_block_keeps_its_true_line_numbers(self, tmp_path, size):
+        pem = _pem() if size == "large" else (
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKj34GkxFhD9\nabcdEFGH1234\n"
+            "-----END RSA PRIVATE KEY-----")
+        src = self._pem_above_function(pem)
+        lines = src.split("\n")
+        p = tmp_path / "k.py"
+        p.write_text(src, encoding="utf-8")
+        # A small budget puts each top-level unit in its own chunk, so each
+        # function's chunk starts at the function: line_start is what is cited.
+        chunks = chunk_file(p, "proj", "k.py", chunk_size=40)
+        key_line = pem.split("\n")[2]
+        assert not any(key_line in c.text for c in chunks), "key material survived"
+        for name in ("target", "second"):
+            real = lines.index(next(ln for ln in lines if ln.startswith(f"def {name}("))) + 1
+            holder = next(c for c in chunks if f"def {name}(" in c.raw_text)
+            assert holder.line_start > 0, f"{name}: line numbers lost"
+            if holder.raw_text.startswith(f"def {name}("):
+                assert holder.line_start == real, f"{name}: cited {holder.line_start}, real {real}"
+            assert holder.line_start <= real <= holder.line_end, f"{name}: outside its cited span"
+
+    def test_continuation_pieces_cite_the_lines_they_hold(self, tmp_path):
+        src = "def giant(a, b):\n" + "\n".join("    " + s for s in _statements(500)) + "\n"
+        lines = src.split("\n")
+        p = tmp_path / "g.py"
+        p.write_text(src, encoding="utf-8")
+        chunks = chunk_file(p, "proj", "g.py")
+        assert len(chunks) > 5
+        for c in chunks:
+            body = c.raw_text.split("# ... (continued)\n", 1)[-1].split("\n")
+            assert c.line_start > 0, f"chunk {c.chunk_index}: line numbers lost"
+            first = body[0] if c.chunk_index else lines[0]
+            assert lines[c.line_start - 1].strip() == first.strip()
+            assert c.line_end - c.line_start + 1 == len(body)
+
+    def test_redact_keep_lines_preserves_line_count(self):
+        from ragtools.chunking.common import redact_keep_lines
+
+        text = f"a\nKEY = '''\n{_pem()}\n'''\nb\nc"
+        out = redact_keep_lines(text)
+        assert out.count("\n") == text.count("\n")
+        assert out.split("\n")[-2:] == ["b", "c"]
+        assert "REDACTED:private_key_block" in out
+
+    def test_python_secret_in_string_literal_still_a_function(self, tmp_path):
+        p = tmp_path / "s.py"
+        p.write_text('def connect(host):\n    api_key = "0123456789abcdef0123456789abcdef"\n'
+                     '    return open_session(host, api_key)\n', encoding="utf-8")
+        chunks = chunk_file(p, "proj", "s.py")
+        assert any(c.function_name == "connect" and "connect" in c.symbols for c in chunks)
+        assert not any("0123456789abcdef0123" in c.text for c in chunks)
+
+    def test_js_secret_in_string_literal_still_a_function(self, tmp_path):
+        p = tmp_path / "s.js"
+        p.write_text('function connect(host) {\n  const apiKey = "0123456789abcdef0123456789abcdef";\n'
+                     '  return openSession(host, apiKey);\n}\n', encoding="utf-8")
+        chunks = chunk_file(p, "proj", "s.js")
+        assert any(c.function_name == "connect" and "connect" in c.symbols for c in chunks)
+        assert not any("0123456789abcdef0123" in c.text for c in chunks)
+
+    def test_python_unparseable_after_redaction_still_parsed_from_the_original(self, tmp_path):
+        # `token = <bare hex name>` is valid Python; redacted it becomes
+        # `token = ***REDACTED:...***`, which is not.
+        p = tmp_path / "u.py"
+        p.write_text("def first():\n    token = abcdef0123456789abcdef0123\n    return token\n\n\n"
+                     "class Holder:\n    def method(self):\n        return 1\n", encoding="utf-8")
+        chunks = chunk_file(p, "proj", "u.py")
+        symbols = {s for c in chunks for s in c.symbols}
+        assert {"first", "Holder", "method"} <= symbols
+        assert any(c.function_name == "first" for c in chunks)
+        assert not any("abcdef0123456789abcdef0123" in c.text for c in chunks)
+
+
 class TestFinalizeSafetyNet:
     def test_oversized_chunk_is_resplit_and_renumbered(self, counter):
         budget = Budget(counter=counter)

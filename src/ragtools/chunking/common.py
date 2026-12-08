@@ -6,9 +6,48 @@ so the markdown, code, and config chunkers stay consistent.
 
 from __future__ import annotations
 
+import difflib
 import hashlib
+import re
 
 from ragtools.models import Chunk
+
+_MASK_RE = re.compile(r"\*\*\*REDACTED:[a-z_]+\*\*\*")
+
+
+def redact_keep_lines(text: str) -> str:
+    """``secret_scan.redact_text`` with the LINE COUNT preserved.
+
+    The chunkers redact the whole source before splitting (a split must never
+    hide a secret from the rules). A multi-line match — a PEM block — collapses
+    to a one-line placeholder, which would shift every later line: chunks cite
+    file:line, so the removed newlines are put back right after the placeholder.
+    Line ``i`` of the result is line ``i`` of the input, redacted.
+    """
+    from ragtools.secret_scan import redact_text
+
+    out = redact_text(text)
+    if out.count("\n") == text.count("\n"):
+        return out
+    src_lines = text.split("\n")
+    out_lines = out.split("\n")
+    fixed: list[str] = []
+    matcher = difflib.SequenceMatcher(a=src_lines, b=out_lines, autojunk=False)
+    for tag, a0, a1, b0, b1 in matcher.get_opcodes():
+        block = out_lines[b0:b1]
+        missing = (a1 - a0) - (b1 - b0)
+        if tag != "equal" and missing > 0:
+            if block:
+                last = block[-1]
+                ends = [m.end() for m in _MASK_RE.finditer(last)]
+                cut = ends[-1] if ends else len(last)
+                block = block[:-1] + [last[:cut]] + [""] * (missing - 1) + [last[cut:]]
+            else:
+                block = [""] * missing
+        fixed.extend(block)
+    result = "\n".join(fixed)
+    return result if result.count("\n") == text.count("\n") else out
+
 
 #: Between a chunk's context header and its body, in ``Chunk.text``.
 HEADER_SEP = "\n\n"

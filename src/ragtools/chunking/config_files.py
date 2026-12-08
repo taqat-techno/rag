@@ -13,10 +13,9 @@ import re
 from pathlib import Path
 
 from ragtools.chunking.budget import Budget, finalize_chunks, split_text_counted
-from ragtools.chunking.common import HEADER_SEP, build_chunk, chunk_header
+from ragtools.chunking.common import HEADER_SEP, build_chunk, chunk_header, redact_keep_lines
 from ragtools.chunking.languages import CONFIG
 from ragtools.models import Chunk
-from ragtools.secret_scan import redact_text
 
 
 def chunk_config_file(
@@ -43,7 +42,7 @@ def chunk_config_file(
     # too, but a rule can only match text that is in one chunk: a PEM block
     # (BEGIN..END) or a key = value pair cut across a boundary would pass it.
     # Real-token sizing splits far more often than the old estimate did.
-    source = redact_text(source)
+    source = redact_keep_lines(source)
     if not source.strip():
         return []
 
