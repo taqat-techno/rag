@@ -1,0 +1,50 @@
+{"id": "id-01", "group": "identifier", "query": "ORB-4041 allocator stalled", "scope": ["orbit_planner"], "expected_files": ["orbit_planner/docs/incidents.md"], "label_status": "literal_match"}
+{"id": "id-02", "group": "identifier", "query": "what was ORB-4107 about", "scope": ["orbit_planner"], "expected_files": ["orbit_planner/docs/incidents.md"], "label_status": "literal_match"}
+{"id": "id-03", "group": "identifier", "query": "ORB-4230", "scope": ["orbit_planner"], "expected_files": ["orbit_planner/docs/incidents.md"], "label_status": "literal_match"}
+{"id": "id-04", "group": "identifier", "query": "GH-PUMP-220", "scope": ["greenhouse_ops"], "expected_files": ["greenhouse_ops/maintenance.md"], "label_status": "literal_match"}
+{"id": "id-05", "group": "identifier", "query": "ALM-12 response", "scope": ["greenhouse_ops"], "expected_files": ["greenhouse_ops/alarms.md"], "label_status": "literal_match"}
+{"id": "id-06", "group": "identifier", "query": "what does alarm ALM-47 mean", "scope": ["greenhouse_ops"], "expected_files": ["greenhouse_ops/alarms.md"], "label_status": "literal_match"}
+{"id": "id-07", "group": "identifier", "query": "ADR-007", "scope": ["orbit_planner"], "expected_files": ["orbit_planner/docs/adr/adr-007-slot-cache.md"], "label_status": "literal_match"}
+{"id": "id-08", "group": "identifier", "query": "ledger.exceptions queue", "scope": ["ledger_service"], "expected_files": ["ledger_service/ledger/reconcile.py", "ledger_service/config/ledger.yaml"], "label_status": "literal_match"}
+{"id": "id-09", "group": "identifier", "query": "simscope driver", "scope": ["orbit_planner"], "expected_files": ["orbit_planner/README.md"], "label_status": "literal_match"}
+{"id": "id-10", "group": "identifier", "query": "ALM-31", "scope": ["greenhouse_ops", "orbit_planner"], "expected_files": ["greenhouse_ops/alarms.md"], "label_status": "literal_match"}
+{"id": "dt-01", "group": "date", "query": "what changed on 2025-03-14", "scope": ["orbit_planner"], "expected_files": ["orbit_planner/docs/changelog.md"], "label_status": "literal_match"}
+{"id": "dt-02", "group": "date", "query": "release from November 2024", "scope": ["orbit_planner"], "expected_files": ["orbit_planner/docs/changelog.md"], "label_status": "literal_match"}
+{"id": "dt-03", "group": "date", "query": "what happened on 2025-02-09", "scope": ["orbit_planner"], "expected_files": ["orbit_planner/docs/incidents.md"], "label_status": "literal_match"}
+{"id": "dt-04", "group": "date", "query": "maintenance done on 2025-05-18", "scope": ["greenhouse_ops"], "expected_files": ["greenhouse_ops/maintenance.md"], "label_status": "literal_match"}
+{"id": "dt-05", "group": "date", "query": "2025-06-30 firmware update", "scope": ["greenhouse_ops"], "expected_files": ["greenhouse_ops/maintenance.md"], "label_status": "literal_match"}
+{"id": "dt-06", "group": "date", "query": "when was the slot cache decision accepted", "scope": ["orbit_planner"], "expected_files": ["orbit_planner/docs/adr/adr-007-slot-cache.md"], "label_status": "literal_match"}
+{"id": "dt-07", "group": "date", "query": "what was fixed in January 2025", "scope": ["orbit_planner"], "expected_files": ["orbit_planner/docs/changelog.md"], "label_status": "literal_match"}
+{"id": "dt-08", "group": "date", "query": "what time does reconciliation run each night", "scope": ["ledger_service"], "expected_files": ["ledger_service/config/ledger.yaml"], "label_status": "literal_match"}
+{"id": "dt-09", "group": "date", "query": "pump replaced in April 2025", "scope": ["greenhouse_ops"], "expected_files": ["greenhouse_ops/maintenance.md"], "label_status": "literal_match"}
+{"id": "cs-01", "group": "code_symbol", "query": "LedgerReconciler", "scope": ["ledger_service"], "expected_files": ["ledger_service/ledger/reconcile.py"], "label_status": "literal_match"}
+{"id": "cs-02", "group": "code_symbol", "query": "match_settlements", "scope": ["ledger_service"], "expected_files": ["ledger_service/ledger/reconcile.py"], "label_status": "literal_match"}
+{"id": "cs-03", "group": "code_symbol", "query": "MAX_DRIFT_CENTS", "scope": ["ledger_service"], "expected_files": ["ledger_service/ledger/reconcile.py", "ledger_service/config/ledger.yaml"], "label_status": "literal_match"}
+{"id": "cs-04", "group": "code_symbol", "query": "convert_amount", "scope": ["ledger_service"], "expected_files": ["ledger_service/ledger/currency.py"], "label_status": "literal_match"}
+{"id": "cs-05", "group": "code_symbol", "query": "RATE_CACHE_TTL_SECONDS", "scope": ["ledger_service"], "expected_files": ["ledger_service/ledger/currency.py"], "label_status": "literal_match"}
+{"id": "cs-06", "group": "code_symbol", "query": "createInvoice", "scope": ["ledger_service"], "expected_files": ["ledger_service/api/invoices.ts"], "label_status": "literal_match"}
+{"id": "cs-07", "group": "code_symbol", "query": "InvoiceDraft interface", "scope": ["ledger_service"], "expected_files": ["ledger_service/api/invoices.ts"], "label_status": "literal_match"}
+{"id": "cs-08", "group": "code_symbol", "query": "settlement_batches table", "scope": ["ledger_service"], "expected_files": ["ledger_service/db/schema.sql"], "label_status": "literal_match"}
+{"id": "cs-09", "group": "code_symbol", "query": "publish_exceptions", "scope": ["ledger_service"], "expected_files": ["ledger_service/ledger/reconcile.py"], "label_status": "literal_match"}
+{"id": "cs-10", "group": "code_symbol", "query": "validateDraft", "scope": ["ledger_service"], "expected_files": ["ledger_service/api/invoices.ts"], "label_status": "literal_match"}
+{"id": "cp-01", "group": "conceptual", "query": "how does the allocator assign targets to telescopes", "scope": ["orbit_planner"], "expected_files": ["orbit_planner/README.md"], "label_status": "literal_match"}
+{"id": "cp-02", "group": "conceptual", "query": "when is a target considered visible from a site", "scope": ["orbit_planner"], "expected_files": ["orbit_planner/README.md"], "label_status": "literal_match"}
+{"id": "cp-03", "group": "conceptual", "query": "why are free slots kept in memory", "scope": ["orbit_planner"], "expected_files": ["orbit_planner/docs/adr/adr-007-slot-cache.md"], "label_status": "literal_match"}
+{"id": "cp-04", "group": "conceptual", "query": "how are duplicate notification emails prevented", "scope": ["orbit_planner"], "expected_files": ["orbit_planner/docs/incidents.md"], "label_status": "literal_match"}
+{"id": "cp-05", "group": "conceptual", "query": "how much rounding difference is tolerated when matching a settlement", "scope": ["ledger_service"], "expected_files": ["ledger_service/README.md", "ledger_service/ledger/reconcile.py", "ledger_service/config/ledger.yaml"], "label_status": "literal_match"}
+{"id": "cp-06", "group": "conceptual", "query": "how long are exchange rates cached", "scope": ["ledger_service"], "expected_files": ["ledger_service/README.md", "ledger_service/ledger/currency.py", "ledger_service/config/ledger.yaml"], "label_status": "literal_match"}
+{"id": "cp-07", "group": "conceptual", "query": "when is watering skipped for a bench", "scope": ["greenhouse_ops"], "expected_files": ["greenhouse_ops/README.md"], "label_status": "literal_match"}
+{"id": "cp-08", "group": "conceptual", "query": "what to check first when line pressure is low", "scope": ["greenhouse_ops"], "expected_files": ["greenhouse_ops/alarms.md"], "label_status": "literal_match"}
+{"id": "cp-09", "group": "conceptual", "query": "what happens to watering when a moisture probe stops reporting", "scope": ["greenhouse_ops"], "expected_files": ["greenhouse_ops/alarms.md"], "label_status": "literal_match"}
+{"id": "cp-10", "group": "conceptual", "query": "how are unmatched settlements handled", "scope": ["ledger_service"], "expected_files": ["ledger_service/README.md", "ledger_service/ledger/reconcile.py"], "label_status": "drafted_judgement"}
+{"id": "cp-11", "group": "conceptual", "query": "what does the night crew do when the greenhouse gets too hot", "scope": ["greenhouse_ops"], "expected_files": ["greenhouse_ops/alarms.md"], "label_status": "drafted_judgement"}
+{"id": "cp-12", "group": "conceptual", "query": "how is weather taken into account when scheduling", "scope": ["orbit_planner"], "expected_files": ["orbit_planner/docs/changelog.md"], "label_status": "drafted_judgement"}
+{"id": "cp-13", "group": "conceptual", "query": "how do research and outreach requests compete", "scope": ["orbit_planner", "ledger_service"], "expected_files": ["orbit_planner/docs/changelog.md"], "label_status": "drafted_judgement"}
+{"id": "cp-14", "group": "conceptual", "query": "how are money amounts stored", "scope": ["ledger_service"], "expected_files": ["ledger_service/README.md", "ledger_service/ledger/currency.py"], "label_status": "drafted_judgement"}
+{"id": "ar-01", "group": "arabic", "query": "كيف أطلب رصد هدف سماوي", "scope": ["orbit_planner"], "expected_files": ["orbit_planner/docs/guide_ar.md"], "label_status": "literal_match"}
+{"id": "ar-02", "group": "arabic", "query": "متى تصل الصور بعد الرصد", "scope": ["orbit_planner"], "expected_files": ["orbit_planner/docs/guide_ar.md"], "label_status": "literal_match"}
+{"id": "ar-03", "group": "arabic", "query": "تعليمات التعامل مع المبيدات", "scope": ["greenhouse_ops"], "expected_files": ["greenhouse_ops/safety_ar.md"], "label_status": "literal_match"}
+{"id": "ar-04", "group": "arabic", "query": "ماذا أفعل عند انقطاع الكهرباء", "scope": ["greenhouse_ops"], "expected_files": ["greenhouse_ops/safety_ar.md"], "label_status": "literal_match"}
+{"id": "ar-05", "group": "arabic", "query": "ماذا يحدث إذا كانت السماء غائمة", "scope": ["orbit_planner"], "expected_files": ["orbit_planner/docs/guide_ar.md"], "label_status": "drafted_judgement"}
+{"id": "ns-01", "group": "conceptual", "query": "is the planner open source", "scope": ["orbit_planner"], "expected_files": [], "label_status": "no_answer_in_corpus"}
+{"id": "ns-02", "group": "identifier", "query": "ORB-9999", "scope": ["orbit_planner"], "expected_files": [], "label_status": "unlabelled"}
