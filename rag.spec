@@ -8,7 +8,15 @@ Builds a one-dir bundle with:
 - Pre-downloaded embedding model
 
 Usage:
-  pyinstaller rag.spec
+  pyinstaller rag.spec                          # torch runtime (default)
+  RAG_BUILD_ENCODER=onnx pyinstaller rag.spec   # ONNX runtime, no PyTorch
+
+The embedding runtime is chosen at BUILD time by ``RAG_BUILD_ENCODER``
+(``torch`` | ``onnx``). A torch bundle carries PyTorch, transformers and
+sentence-transformers and leaves ONNX Runtime out; an onnx bundle is the
+reverse. scikit-learn and SciPy are in both: the Knowledge Map's PCA
+(``service/map_data.py``) imports ``sklearn.decomposition``, whichever runtime
+computes the vectors.
 
 Output:
   dist/rag/rag.exe
@@ -32,10 +40,26 @@ datas = [
     (os.path.join(SRC_DIR, "ragtools", "service", "static"), os.path.join("ragtools", "service", "static")),
 ]
 
-# Include pre-downloaded model if available
-MODEL_CACHE = os.path.join(PROJECT_ROOT, "build", "model_cache")
-if os.path.exists(MODEL_CACHE):
-    datas.append((MODEL_CACHE, "model_cache"))
+# The model is NOT PyInstaller data. It ships once, at `<bundle>/model_cache`,
+# beside the executable — the path `encoder.packaged_model_cache()` reads. It
+# used to be added here as well, which put a second, never-read copy in
+# `_internal/model_cache` (with every Hugging Face blob duplicate inside it).
+# `scripts/build.py` copies the cache beside the executable and
+# `scripts/slim_model_cache.py` reduces it to one snapshot; the release workflow
+# then fails the build unless the bundle holds exactly one weights file.
+
+ENCODER = (os.environ.get("RAG_BUILD_ENCODER") or "torch").strip().lower()
+if ENCODER not in ("torch", "onnx"):
+    raise SystemExit(f"RAG_BUILD_ENCODER={ENCODER!r}: expected 'torch' or 'onnx'")
+print(f"rag.spec: building the {ENCODER} embedding runtime")
+
+#: The torch stack. Collected for a torch bundle, EXCLUDED from an onnx one —
+#: excluded, not merely left uncollected, because the build venv usually has it
+#: installed, and PyInstaller's analysis follows ANY import statement it finds,
+#: including optional ones inside `try:` blocks of other packages.
+_TORCH_STACK = ['sentence_transformers', 'transformers', 'torch']
+_TORCH_ONLY_EXCLUDES = ['torch', 'torchvision', 'torchaudio', 'transformers',
+                        'sentence_transformers', 'kernels', 'safetensors']
 
 binaries = []
 
@@ -51,16 +75,28 @@ binaries = []
 import importlib.util as _ilu
 
 _OPTIONAL_PACKAGES = ['kernels']
-for pkg in ['sentence_transformers', 'transformers', 'torch'] + [
-        p for p in _OPTIONAL_PACKAGES if _ilu.find_spec(p) is not None]:
+if ENCODER == "torch":
+    _collected = _TORCH_STACK + [
+        p for p in _OPTIONAL_PACKAGES if _ilu.find_spec(p) is not None]
+else:
+    # ONNX Runtime ships its provider DLLs as package data; `tokenizers` is a
+    # compiled extension. Both are needed by embedding/onnx_encoder.py and by
+    # nothing else.
+    _collected = ['onnxruntime', 'tokenizers']
+for pkg in _collected:
     pkg_datas, pkg_binaries, pkg_hiddenimports = collect_all(pkg)
     datas += pkg_datas
     binaries += pkg_binaries
 
 # Hidden imports that PyInstaller misses
+_runtime_hiddenimports = (
+    collect_submodules('sentence_transformers') + collect_submodules('transformers')
+    if ENCODER == "torch"
+    else ["onnxruntime", "tokenizers", "ragtools.embedding.onnx_encoder"]
+)
+
 hiddenimports = (
-    collect_submodules('sentence_transformers')
-    + collect_submodules('transformers')
+    _runtime_hiddenimports
     + collect_submodules('uvicorn')
     + collect_submodules('starlette')
     + collect_submodules('fastapi')
@@ -145,7 +181,7 @@ a = Analysis(
         "notebook",
         "matplotlib",
         "tkinter",
-    ],
+    ] + (_TORCH_ONLY_EXCLUDES if ENCODER == "onnx" else ["onnxruntime"]),
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,

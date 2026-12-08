@@ -19,6 +19,13 @@ Hub only on a genuine, classified cache miss. When the model cannot be had at
 all, raise :class:`ModelUnavailable` — a named failure the crash recorder can
 attribute to the encoder, rather than an anonymous exit code that reads like a
 storage outage.
+
+**Two runtimes, one class.** ``encoder_backend = "torch"`` (the default) is the
+Sentence Transformers path above, unchanged. ``"onnx"`` computes the same
+model's embeddings with ONNX Runtime (:mod:`ragtools.embedding.onnx_encoder`)
+and never imports ``torch`` or ``sentence_transformers`` — which is why the
+``SentenceTransformer`` import below is lazy (a module ``__getattr__`` keeps
+``encoder.SentenceTransformer`` addressable for code and tests that use it).
 """
 
 import contextlib
@@ -29,7 +36,6 @@ from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
-from sentence_transformers import SentenceTransformer
 
 logger = logging.getLogger("ragtools.service")
 
@@ -44,6 +50,35 @@ _OFFLINE_ENV = ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
 #: Opt out of the network fallback entirely. Set by tests, and available to
 #: anyone who would rather a missing model fail loudly than download silently.
 OFFLINE_ONLY_ENV = "RAG_EMBEDDING_OFFLINE_ONLY"
+
+
+#: Runtimes :class:`Encoder` can run. Mirrors ``config._SUPPORTED_ENCODER_BACKENDS``;
+#: an unknown value is refused, never mapped to a default.
+BACKEND_TORCH = "torch"
+BACKEND_ONNX = "onnx"
+_BACKENDS = (BACKEND_TORCH, BACKEND_ONNX)
+
+
+def __getattr__(name):
+    """Import ``SentenceTransformer`` on first use, not at module import.
+
+    The ONNX runtime must not pay for (or, in a torch-free bundle, fail on)
+    ``import sentence_transformers``, which imports torch. Assigning
+    ``encoder.SentenceTransformer`` still replaces it for :func:`_construct`.
+    """
+    if name == "SentenceTransformer":
+        from sentence_transformers import SentenceTransformer
+
+        globals()["SentenceTransformer"] = SentenceTransformer
+        return SentenceTransformer
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _sentence_transformer_class():
+    cls = globals().get("SentenceTransformer")
+    if cls is None:
+        cls = __getattr__("SentenceTransformer")
+    return cls
 
 
 class ModelUnavailable(RuntimeError):
@@ -128,7 +163,7 @@ def _construct(model_name, cache_folder, *, local_only):
     kwargs = {"device": "cpu", "local_files_only": local_only}
     if cache_folder is not None:
         kwargs["cache_folder"] = str(cache_folder)
-    return SentenceTransformer(model_name, **kwargs)
+    return _sentence_transformer_class()(model_name, **kwargs)
 
 
 def load_model(model_name, *, cache_folder=None, allow_network=None):
@@ -149,6 +184,15 @@ def load_model(model_name, *, cache_folder=None, allow_network=None):
     searched = [cache] if cache is not None else []
     if allow_network is None:
         allow_network = not offline_only()
+
+    try:
+        _sentence_transformer_class()
+    except ImportError as exc:
+        # A torch-free (ONNX) build asked for the torch runtime. Neither the
+        # cache nor the network can fix that, so say what can.
+        raise ModelUnavailable(model_name, searched, ImportError(
+            f"{exc}. This installation has no PyTorch runtime; set "
+            "encoder_backend = \"onnx\"")) from exc
 
     try:
         with _network_disabled():
@@ -172,13 +216,63 @@ def load_model(model_name, *, cache_folder=None, allow_network=None):
     return model
 
 
-class Encoder:
-    """Thin wrapper around SentenceTransformer for consistent encoding."""
+def resolve_encoder_backend(backend=None) -> str:
+    """The runtime an :class:`Encoder` will use: explicit argument, else settings.
 
-    def __init__(self, model_name: str = "all-MiniLM-L6-v2"):
+    The ten call sites construct ``Encoder(settings.embedding_model)`` and pass
+    no runtime, so the setting is read here, through the same sources (env >
+    config file > default) every ``Settings()`` reads.
+    """
+    if backend is None:
+        from ragtools.config import Settings
+
+        backend = Settings().encoder_backend
+    value = (backend or "").strip().lower()
+    if value not in _BACKENDS:
+        raise ValueError(
+            f"encoder_backend={backend!r} is not supported; expected one of "
+            f"{', '.join(_BACKENDS)}")
+    return value
+
+
+def load_onnx_model(model_name, *, cache_folder=None):
+    """The ONNX twin of :func:`load_model`: local files only, ever.
+
+    There is no network fallback on this path. The ONNX graph is produced at
+    build time; a cache without it is a build defect, reported as
+    :class:`ModelUnavailable` with the paths that were searched.
+    """
+    from ragtools.embedding.onnx_encoder import OnnxEncoder
+
+    cache = cache_folder if cache_folder is not None else resolve_model_cache()
+    try:
+        model = OnnxEncoder(model_name, cache_dir=cache)
+    except (ImportError, OSError, ValueError, KeyError) as exc:
+        searched = getattr(exc, "searched", None) or ([cache] if cache is not None else [])
+        raise ModelUnavailable(model_name, searched, exc) from exc
+    logger.info("Encoder %s loaded under ONNX Runtime from %s; no network was used",
+                model_name, model.snapshot)
+    return model
+
+
+class Encoder:
+    """One embedding model, under the runtime ``encoder_backend`` selects.
+
+    ``backend`` defaults to the configured ``encoder_backend``. Under
+    ``"torch"`` this is exactly the pre-3.6.0 Sentence Transformers encoder and
+    ``.model`` is the ``SentenceTransformer``; under ``"onnx"`` ``.model`` is the
+    :class:`~ragtools.embedding.onnx_encoder.OnnxEncoder`.
+    """
+
+    def __init__(self, model_name: str = "all-MiniLM-L6-v2", *, backend: str | None = None):
         self.model_name = model_name
-        self.model = load_model(model_name)
-        self.dimension = self.model.get_sentence_embedding_dimension()
+        self.backend = resolve_encoder_backend(backend)
+        if self.backend == BACKEND_ONNX:
+            self.model = load_onnx_model(model_name)
+            self.dimension = self.model.dimension
+        else:
+            self.model = load_model(model_name)
+            self.dimension = self.model.get_sentence_embedding_dimension()
         self._query_cache: OrderedDict[str, np.ndarray] = OrderedDict()
         self._cache_lock = threading.Lock()
 
@@ -189,11 +283,15 @@ class Encoder:
         returned record is what :func:`~ragtools.embedding.backend.assert_model_compatible`
         checks on every collection open. ``normalize`` is always True here —
         :meth:`encode_batch` / :meth:`encode_query` pass ``normalize_embeddings=True``.
+        ``runtime`` names the runtime that actually computes the vectors.
         """
-        from ragtools.embedding.backend import ModelMetadata
+        from ragtools.embedding.backend import RUNTIME_TORCH, ModelMetadata
 
+        if self.backend == BACKEND_ONNX:
+            return self.model.metadata()
         return ModelMetadata(
-            model_name=self.model_name, dimension=self.dimension, normalize=True
+            model_name=self.model_name, dimension=self.dimension, normalize=True,
+            runtime=RUNTIME_TORCH,
         )
 
     def encode_batch(self, texts: list[str], batch_size: int = 64) -> np.ndarray:
@@ -206,6 +304,8 @@ class Encoder:
         Returns:
             numpy array of shape (len(texts), dimension)
         """
+        if self.backend == BACKEND_ONNX:
+            return self.model.encode_batch(texts, batch_size=batch_size)
         return self.model.encode(
             texts,
             batch_size=batch_size,
@@ -225,11 +325,14 @@ class Encoder:
                 self._query_cache.move_to_end(query)
                 return self._query_cache[query]
 
-        embedding = self.model.encode(
-            query,
-            normalize_embeddings=True,
-            convert_to_numpy=True,
-        )
+        if self.backend == BACKEND_ONNX:
+            embedding = self.model.encode_batch([query])[0]
+        else:
+            embedding = self.model.encode(
+                query,
+                normalize_embeddings=True,
+                convert_to_numpy=True,
+            )
         with self._cache_lock:
             self._query_cache[query] = embedding
             if len(self._query_cache) > _QUERY_CACHE_SIZE:
