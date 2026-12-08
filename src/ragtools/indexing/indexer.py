@@ -18,6 +18,7 @@ from qdrant_client.models import (
     MatchAny,
     MatchValue,
     Modifier,
+    OptimizersConfigDiff,
     PointStruct,
     SparseVectorParams,
     VectorParams,
@@ -68,6 +69,10 @@ def assert_collection_model_compatible(client: QdrantClient, name: str, expected
         )
 
 
+#: Segments a new collection starts with. See :func:`_create_collection`.
+COLLECTION_SEGMENTS = 2
+
+
 def _create_collection(client: QdrantClient, name: str, dim: int) -> None:
     """Create a collection in the 3.6.0 layout: hybrid-capable.
 
@@ -81,6 +86,14 @@ def _create_collection(client: QdrantClient, name: str, dim: int) -> None:
     ``update_collection`` answers "Not existing vector name"), so a collection
     built before 3.6.0 stays dense-only until the next rebuild creates a fresh
     one — nothing here ever imposes a re-index.
+
+    ``default_segment_number`` is set because the engine's default (one segment
+    per CPU core, 8 here) preallocates storage per segment per vector, and the
+    sparse vector adds its own page to each. Measured on Qdrant 1.15.5 with 60
+    points: dense-only 433 MB, hybrid 706 MB, hybrid with 2 segments 273 MB.
+    Under ``per_project`` that fixed cost is paid once per project — 23 projects
+    re-indexed at the default came to 21 GB, against 6.4 GB for the whole
+    pre-3.6.0 index. The embedded engine ignores the setting.
     """
     client.create_collection(
         collection_name=name,
@@ -88,6 +101,7 @@ def _create_collection(client: QdrantClient, name: str, dim: int) -> None:
         sparse_vectors_config={
             LEXICAL_VECTOR: SparseVectorParams(modifier=Modifier.IDF),
         },
+        optimizers_config=OptimizersConfigDiff(default_segment_number=COLLECTION_SEGMENTS),
     )
 
 

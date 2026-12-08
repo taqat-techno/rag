@@ -334,3 +334,20 @@ def _run_full_index_memory(settings: Settings) -> dict:
 
     stats["projects"] = sorted(stats["projects"])
     return stats
+
+
+def test_new_collections_are_created_with_a_bounded_segment_count():
+    """The engine default is one segment per CPU core, each preallocating
+    storage per vector. Under per_project that fixed cost is paid per project:
+    23 projects came to 21 GB (measured, 3.6.0 gate). Creation must state it."""
+    from unittest.mock import MagicMock
+
+    from ragtools.indexing import indexer
+
+    client = MagicMock()
+    client.get_collections.return_value.collections = []
+    indexer.ensure_collection(client, "c", 384)
+    kwargs = client.create_collection.call_args.kwargs
+    assert kwargs["optimizers_config"].default_segment_number == indexer.COLLECTION_SEGMENTS
+    assert 1 <= indexer.COLLECTION_SEGMENTS <= 4
+    assert "bm25" in kwargs["sparse_vectors_config"]
