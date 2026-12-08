@@ -32,22 +32,22 @@ def test_dev_isolation_refuses_live_ports_and_dirs(tmp_path):
 
 def test_no_search_path_can_widen_to_global():
     from ragtools.profiles import ClientProfile, ScopeDenied
-    from ragtools.retrieval.router import resolve_scope
+    from ragtools.integration.mcp_authz import scope_for_search
     from ragtools.authz import enforce
 
     owner = ClientProfile(profile_id="o", allowed_projects=None,
                           capability_groups=frozenset({"retrieval"}))
-    # Unscoped owner request must refuse at BOTH the router and the authz gate.
-    with pytest.raises(ScopeDenied):
-        resolve_scope(owner, None)
+    # Unscoped owner request must refuse at the authz gate. (The second gate
+    # this test once checked, `retrieval/router.py`, had no production
+    # importer and was removed in 3.6.0; `scope_for_search` is the real one.)
     with pytest.raises(ScopeDenied):
         enforce(owner, "search_knowledge_base", requested_projects=None)
 
     # A foreign project is dropped, never searched.
     bot = ClientProfile(profile_id="b", allowed_projects=frozenset({"mine"}),
                         capability_groups=frozenset({"retrieval"}))
-    scope = resolve_scope(bot, ["mine", "foreign"])
-    assert "foreign" not in scope.searchable()
+    scope = scope_for_search(bot, projects=["mine", "foreign"])
+    assert "foreign" not in scope
 
 
 # --- INVARIANT 3: secrets never reach vectors (S1, CRITICAL) -------------

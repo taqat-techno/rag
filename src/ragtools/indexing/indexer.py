@@ -17,7 +17,9 @@ from qdrant_client.models import (
     FieldCondition,
     MatchAny,
     MatchValue,
+    Modifier,
     PointStruct,
+    SparseVectorParams,
     VectorParams,
 )
 
@@ -30,6 +32,11 @@ from ragtools.indexing.scanner import (
 )
 from ragtools.indexing.state import IndexState
 from ragtools.models import Chunk
+from ragtools.retrieval.fusion import (
+    DENSE_VECTOR,
+    LEXICAL_VECTOR,
+    document_sparse,
+)
 from ragtools.transport import retry_call
 
 if TYPE_CHECKING:
@@ -61,22 +68,44 @@ def assert_collection_model_compatible(client: QdrantClient, name: str, expected
         )
 
 
+def _create_collection(client: QdrantClient, name: str, dim: int) -> None:
+    """Create a collection in the 3.6.0 layout: hybrid-capable.
+
+    The dense vector is the UNNAMED default vector, exactly as before 3.6.0, so
+    every reader of it keeps working. The lexical channel is an additional
+    named sparse vector whose IDF the engine computes (``Modifier.IDF``); the
+    term-frequency half is ours (:func:`ragtools.retrieval.fusion.document_sparse`).
+
+    Only NEW collections get it. Qdrant cannot add a sparse vector to an
+    existing collection (measured on 1.15.5, server and embedded:
+    ``update_collection`` answers "Not existing vector name"), so a collection
+    built before 3.6.0 stays dense-only until the next rebuild creates a fresh
+    one — nothing here ever imposes a re-index.
+    """
+    client.create_collection(
+        collection_name=name,
+        vectors_config=VectorParams(size=dim, distance=Distance.COSINE),
+        sparse_vectors_config={
+            LEXICAL_VECTOR: SparseVectorParams(modifier=Modifier.IDF),
+        },
+    )
+
+
 def ensure_collection(client: QdrantClient, name: str, dim: int) -> None:
     """Create the collection if it doesn't exist; else verify it's compatible.
 
     Uses cosine distance and the specified vector dimension. If the collection
     already exists, its stored dimension must match ``dim`` (A5 refusal on a
-    model mismatch) — it is not silently reused under the wrong model.
+    model mismatch) — it is not silently reused under the wrong model. An
+    existing collection is never altered: one without the lexical vector stays
+    dense-only (see :func:`_create_collection`).
     """
     existing = [c.name for c in client.get_collections().collections]
     if name in existing:
         assert_collection_model_compatible(client, name, dim)
         return
 
-    client.create_collection(
-        collection_name=name,
-        vectors_config=VectorParams(size=dim, distance=Distance.COSINE),
-    )
+    _create_collection(client, name, dim)
 
 
 def recreate_collection(client: QdrantClient, name: str, dim: int) -> None:
@@ -100,10 +129,7 @@ def recreate_collection(client: QdrantClient, name: str, dim: int) -> None:
             points_selector=FilterSelector(filter=Filter()),
         )
     else:
-        client.create_collection(
-            collection_name=name,
-            vectors_config=VectorParams(size=dim, distance=Distance.COSINE),
-        )
+        _create_collection(client, name, dim)
 
 
 def chunks_to_points(chunks: list[Chunk], embeddings, file_hash: str) -> list[PointStruct]:
@@ -115,13 +141,21 @@ def chunks_to_points(chunks: list[Chunk], embeddings, file_hash: str) -> list[Po
         file_hash: SHA256 hash of the source file.
 
     Returns:
-        List of PointStruct ready for upsert.
+        List of PointStruct ready for upsert. Each carries BOTH vectors — the
+        dense one under the default name and the lexical one under
+        :data:`~ragtools.retrieval.fusion.LEXICAL_VECTOR` — built from the
+        same enriched text the dense vector encodes. :func:`upsert_points`
+        drops the lexical one for a collection that has no slot for it, so
+        callers never need to know which kind of collection they write to.
     """
     points = []
     for chunk, embedding in zip(chunks, embeddings):
         point = PointStruct(
             id=chunk.chunk_id,
-            vector=embedding.tolist(),
+            vector={
+                DENSE_VECTOR: embedding.tolist(),
+                LEXICAL_VECTOR: document_sparse(chunk.text),
+            },
             payload={
                 "project_id": chunk.project_id,
                 "file_path": chunk.file_path,
@@ -176,7 +210,15 @@ _POINT_OVERHEAD_BYTES = 512
 def _point_bytes(point) -> int:
     """Estimated wire size of one point. See :data:`_UPSERT_BATCH_BYTES`."""
     vector = getattr(point, "vector", None)
-    dims = len(vector) if isinstance(vector, (list, tuple)) else 0
+    dims = 0
+    if isinstance(vector, dict):
+        dense = vector.get(DENSE_VECTOR)
+        dims = len(dense) if isinstance(dense, (list, tuple)) else 0
+        sparse = vector.get(LEXICAL_VECTOR)
+        # An index and a value per term: about one dimension's worth of JSON.
+        dims += len(getattr(sparse, "indices", None) or ())
+    elif isinstance(vector, (list, tuple)):
+        dims = len(vector)
     payload = getattr(point, "payload", None) or {}
     text = payload.get("text") or ""
     return dims * _VECTOR_JSON_BYTES_PER_DIM + len(text) + _POINT_OVERHEAD_BYTES
@@ -231,6 +273,11 @@ def upsert_points(
     Returns: total number of points upserted.
     """
     extra = {} if sleep is None else {"sleep": sleep}
+    # Only points built by ``chunks_to_points`` carry a lexical vector; a
+    # caller passing dense-only points needs no layout check (and no round trip).
+    carries_lexical = any(isinstance(p.vector, dict) for p in points)
+    if carries_lexical and not _accepts_lexical(client, collection_name, extra):
+        points = [_dense_only(p) for p in points]
     total = 0
     for batch in _upsert_batches(points, batch_size, max_bytes):
         retry_call(
@@ -240,6 +287,30 @@ def upsert_points(
         )
         total += len(batch)
     return total
+
+
+def _accepts_lexical(client: QdrantClient, collection_name: str, extra: dict) -> bool:
+    """Does the target collection have a slot for the lexical vector?
+
+    Asked of the engine once per call, with the same retry as the upsert: a
+    transient failure here must not decide the answer. Guessing "no" would
+    write points without their lexical vector into a hybrid collection —
+    silently, and they would never match a lexical query.
+    """
+    params = retry_call(
+        lambda: client.get_collection(collection_name).config.params,
+        describe=f"read the vector layout of {collection_name!r}",
+        **extra,
+    )
+    return LEXICAL_VECTOR in (getattr(params, "sparse_vectors", None) or {})
+
+
+def _dense_only(point: PointStruct) -> PointStruct:
+    """The point as a pre-3.6.0 collection stores it: the dense vector alone."""
+    vector = point.vector
+    if isinstance(vector, dict):
+        return PointStruct(id=point.id, vector=vector[DENSE_VECTOR], payload=point.payload)
+    return point
 
 
 def delete_file_points(
