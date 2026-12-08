@@ -135,7 +135,12 @@ engine: a pinned native `qdrant.exe` that ragtools itself starts and owns on
 - **Documentation (md/README/text)** — heading-based chunking: split at `##`/`###`/`####`, fallback paragraph → sentence.
 - **Source code** (`chunking/code.py`) — code-aware: Python via stdlib `ast` (classes, methods, functions, decorators, imports, constants, docstrings); brace languages (js/ts/java/go/cs/php/css/scss) via a brace-depth scanner; SQL by statement; shell/html generic. **Whole functions/classes are kept in one chunk** — only a single unit larger than `chunk_size` is split, signature-prefixed.
 - **Config/data** (`chunking/config_files.py`) — structure-aware: JSON/package.json by top-level key, YAML by top-level key, TOML/INI by `[section]`, others by line packing.
-- **chunk_size=400 tokens, chunk_overlap=100 tokens**
+- **chunk_size=256 tokens, chunk_overlap=64 tokens — counted by the model's own
+  tokenizer** (`embedding/tokenizer.py`, `chunking/budget.py`). 256 is the
+  embedding model's window; through 3.5.x the size was 400 *estimated* tokens, so
+  the tail of every long chunk was embedded as nothing. `finalize_chunks`
+  guarantees no chunk exceeds the window, header included; a larger configured
+  size is capped at chunk time, not rejected.
 - **Prepend a context header** to chunk text before embedding — code and config
   chunks get `language file_name > symbol path` (`chunking/common.py`), Markdown
   chunks get the heading path only (`chunking/markdown.py`); **store raw text** in payload for display.
@@ -148,6 +153,22 @@ engine: a pinned native `qdrant.exe` that ragtools itself starts and owns on
 - **Confidence labels**: HIGH (>=0.7), MODERATE (0.5-0.7), LOW (<0.5)
 - **Always include confidence in formatted context** — Claude must know when retrieval is weak
 - **top_k=10** default
+- **`retrieval_mode`**: `hybrid` (default) | `dense`. Hybrid fuses the dense
+  vector with a BM25 sparse vector (named `bm25`, IDF computed by the engine,
+  term frequencies by `retrieval/fusion.py`) using reciprocal-rank fusion.
+  - **`score` is still the dense cosine** and the 0.3 threshold still applies to
+    it. Fusion changes the ORDER, not the number callers read — the HTTP
+    consumers treat `score` and `confidence` as a contract.
+  - **A collection built before 3.6.0 has no sparse vector and one cannot be
+    added in place.** Such a collection is searched dense-only, silently and
+    correctly; it becomes hybrid only after a full re-index.
+  - **`dense` on a 3.6.0-chunked index is a degraded mode, not the old
+    behaviour.** Measured on real data: first-10 hit rate 80.0% against 83.3%
+    for 3.5.3. The smaller chunks need the lexical leg.
+- **`encoder_backend`**: `torch` (default) | `onnx`. Every `Encoder(...)`
+  construction passes `backend=settings.encoder_backend`; an encoder that reads
+  configuration itself builds a second `Settings()` from disk and can disagree
+  with the one the service was started with.
 
 ### Integration
 - **MCP server** for Claude CLI — 6 core tools (`search_knowledge_base`,
@@ -320,7 +341,11 @@ python scripts/eval_retrieval.py --questions tests/fixtures/eval_questions.json 
 - Do NOT suggest Docker, containers, cloud services, hosted solutions, or a Qdrant
   server the user must install and run. The managed engine (`storage_backend =
   "managed"`), which ragtools supervises itself, is the supported server mode.
-- Do NOT add cross-encoder reranking, hybrid search, or SPLADE — these are post-MVP. (The lightweight **priority reranker** in `retrieval/rerank.py` is allowed — it only adds a small additive bonus by `chunk_type`; it does not re-embed or call a second model.)
+- Do NOT add cross-encoder reranking or SPLADE — these are post-MVP. (Hybrid
+  dense + BM25 search was on this list through 3.5.x and is the default as of
+  3.6.0; the rule was overturned by measurement, not by preference — see
+  `retrieval_mode`. It uses the engine's own sparse vectors and no second
+  model.) (The lightweight **priority reranker** in `retrieval/rerank.py` is allowed — it only adds a small additive bonus by `chunk_type`; it does not re-embed or call a second model.)
 - Do NOT open the Qdrant data directory from multiple processes — the service is the sole owner (see `docs/decisions.md` Decision 1)
 - Do NOT use React, npm, or any JS build step for the admin panel — htmx + Jinja2 only (see `docs/decisions.md` Decision 6)
 
@@ -438,8 +463,10 @@ All settings in `config.py` via Pydantic Settings. Override with env vars prefix
 | `RAG_QDRANT_PATH` | `data/qdrant` | Local Qdrant storage |
 | `RAG_COLLECTION_NAME` | `markdown_kb` | Single collection name |
 | `RAG_EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | Do not change without rebuild |
-| `RAG_CHUNK_SIZE` | `400` | Target tokens per chunk |
-| `RAG_CHUNK_OVERLAP` | `100` | Overlap tokens |
+| `RAG_CHUNK_SIZE` | `256` | Tokens per chunk, by the model's tokenizer. Values above the model window (256) are capped. |
+| `RAG_CHUNK_OVERLAP` | `64` | Overlap tokens |
+| `RAG_RETRIEVAL_MODE` | `hybrid` | `hybrid` \| `dense`. Hybrid applies only to collections that carry a sparse vector. |
+| `RAG_ENCODER_BACKEND` | `torch` | `torch` \| `onnx`. |
 | `RAG_TOP_K` | `10` | Default search results |
 | `RAG_SCORE_THRESHOLD` | `0.3` | Minimum similarity score |
 | `RAG_CONTENT_ROOT` | `.` | Root for project discovery |
