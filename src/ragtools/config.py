@@ -50,6 +50,8 @@ CONFIG_VERSION = 3
 #: answer the code can check, and a test can read.
 _SUPPORTED_BACKENDS = frozenset({"embedded", "managed", "external"})
 _SUPPORTED_STRATEGIES = frozenset({"shared", "per_project"})
+_SUPPORTED_RETRIEVAL_MODES = frozenset({"dense", "hybrid"})
+_SUPPORTED_ENCODER_BACKENDS = frozenset({"torch", "onnx"})
 
 
 # --- Project Configuration ---
@@ -487,6 +489,17 @@ class Settings(BaseSettings):
     # Retrieval
     top_k: int = 10
     score_threshold: float = 0.3
+    # How a query is ranked. "hybrid" fuses the engine's BM25 sparse vector
+    # with the dense vector; it applies only to a collection that actually
+    # carries a sparse vector, and every other collection is searched
+    # dense-only. So "hybrid" is safe on an index built before 3.6.0 — it
+    # never requires a re-index, it only uses one when it exists. "dense" is
+    # the pre-3.6.0 behaviour, kept as the escape hatch.
+    retrieval_mode: str = "hybrid"
+    # Which runtime computes embeddings. Stays "torch" until the ONNX runtime
+    # has passed the recorded parity comparison; a collection records the
+    # runtime that produced its vectors (see embedding/backend.py).
+    encoder_backend: str = "torch"
 
     # Index freshness — warn (in /api/status, /health, rag doctor) when the
     # index's last_indexed timestamp is older than this many hours.
@@ -660,6 +673,28 @@ class Settings(BaseSettings):
                 "storage_backend='external' needs storage_url — the address of "
                 "the server you run yourself. ragtools never starts or stops an "
                 "external engine, so it cannot discover one."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _enforce_retrieval_contract(self):
+        """Refuse an unknown ranking mode or encoder runtime at config load.
+
+        Same reasoning as the storage contract above: a typo must name the
+        key, the bad value and the alternatives here, not surface later as a
+        silent fallback to some other ranking than the one that was asked for.
+        """
+        mode = (self.retrieval_mode or "").strip().lower()
+        if mode not in _SUPPORTED_RETRIEVAL_MODES:
+            raise ValueError(
+                f"retrieval_mode={self.retrieval_mode!r} is not supported; "
+                f"expected one of {', '.join(sorted(_SUPPORTED_RETRIEVAL_MODES))}"
+            )
+        runtime = (self.encoder_backend or "").strip().lower()
+        if runtime not in _SUPPORTED_ENCODER_BACKENDS:
+            raise ValueError(
+                f"encoder_backend={self.encoder_backend!r} is not supported; "
+                f"expected one of {', '.join(sorted(_SUPPORTED_ENCODER_BACKENDS))}"
             )
         return self
 
