@@ -22,10 +22,13 @@ def extract_frontmatter(file_path: Path) -> tuple[dict[str, Any], str]:
 
 
 def estimate_tokens(text: str) -> int:
-    """Estimate token count using word count as proxy.
+    """Estimate token count using word count as proxy (``words * 1.33``).
 
-    Rough heuristic: 1 word ≈ 1.33 tokens, so word_count * 1.33.
-    For chunk sizing purposes this is good enough.
+    NOT used for chunk sizing any more, and must not be: it undercounts the
+    model's real WordPiece tokens badly (on this repository 85% of Python
+    chunks sized by it overflowed the 256-token window, so their tail was
+    never embedded). Chunk sizes come from ``embedding.tokenizer`` via
+    ``chunking.budget``. Kept only as a cheap, model-free approximation.
     """
     words = len(text.split())
     return int(words * 1.33)
