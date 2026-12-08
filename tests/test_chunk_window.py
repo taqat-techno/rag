@@ -498,3 +498,51 @@ class TestWindowReport:
         assert chunks
         r = window_report(chunks, counter=counter)
         assert r.ok and r.truncated_tokens == 0, r.as_dict()
+
+
+class TestIndexerReportsTheWindow:
+    """The indexer says how much of what it embedded the model could not read.
+
+    The chunkers guarantee zero; the run reports it instead of assuming it, so
+    the release gate ("truncated tokens = 0") reads a measured number.
+    """
+
+    def _index(self, tmp_path, monkeypatch, text):
+        from ragtools.config import Settings
+        from ragtools.embedding.encoder import Encoder
+        from ragtools.indexing.indexer import ensure_collection, index_file
+
+        doc = tmp_path / "doc.md"
+        doc.write_text(text, encoding="utf-8")
+        client = Settings.get_memory_client()
+        encoder = Encoder("all-MiniLM-L6-v2")
+        ensure_collection(client, "window_test", encoder.dimension)
+        stats: dict = {}
+        count = index_file(client=client, encoder=encoder, collection_name="window_test",
+                           project_id="p", file_path=doc, relative_path="doc.md",
+                           window_stats=stats)
+        return count, stats
+
+    def test_a_long_file_is_indexed_with_nothing_truncated(self, tmp_path, monkeypatch):
+        count, stats = self._index(tmp_path, monkeypatch, "# T\n\n" + ("alpha beta gamma delta. " * 900))
+        assert count > 1
+        assert stats == {"chunks_over_window": 0, "truncated_tokens": 0}
+
+    def test_the_report_can_be_nonzero(self, tmp_path, monkeypatch):
+        """Negative control: if a chunk past the window reached the encoder,
+        the indexer would say so. Simulated by disabling the guarantee."""
+        from ragtools.chunking import dispatch
+
+        def oversized(*args, **kwargs):
+            chunks = real(*args, **kwargs)
+            chunks[0].text = chunks[0].text + (" zeta" * 600)
+            return chunks
+
+        import ragtools.indexing.indexer as indexer_mod
+
+        real = indexer_mod.chunk_file
+        assert real is dispatch.chunk_file
+        monkeypatch.setattr(indexer_mod, "chunk_file", oversized)
+        count, stats = self._index(tmp_path, monkeypatch, "# T\n\nshort body.\n")
+        assert count >= 1
+        assert stats["chunks_over_window"] == 1 and stats["truncated_tokens"] > 300

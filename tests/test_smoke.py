@@ -29,8 +29,8 @@ def test_settings_defaults(settings):
     assert settings.collection_name == "markdown_kb"
     assert settings.embedding_model == "all-MiniLM-L6-v2"
     assert settings.embedding_dim == 384
-    assert settings.chunk_size == 400
-    assert settings.chunk_overlap == 100
+    assert settings.chunk_size == 256
+    assert settings.chunk_overlap == 64
     assert settings.top_k == 10
     assert settings.score_threshold == 0.3
 

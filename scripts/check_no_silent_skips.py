@@ -333,26 +333,16 @@ _FULL_SUITE = Suite(
         ),
 
         # -- optional dependencies deliberately NOT shipped -------------------
-        *[
-            ApprovedSkip(
-                nodeid=f"tests/test_onnx_encoder.py::{name}",
-                reasons=("fastembed not installed",),
-                justification=(
-                    "fastembed is not a declared dependency; the ONNX encoder "
-                    "is an alternative backend, and the tests that matter for "
-                    "the shipped product (its protocol and its error message) "
-                    "run without it"),
-            )
-            for name in ("test_live_onnx_encoder_satisfies_the_protocol",
-                         "test_live_onnx_output_is_normalized",
-                         "test_empty_batch_is_safe")
-        ],
         ApprovedSkip(
-            nodeid="tests/test_onnx_encoder.py::test_missing_dependency_gives_an_actionable_error",
-            reasons=("fastembed IS installed here",),
+            nodeid="tests/test_onnx_encoder.py::test_onnx_matches_the_torch_runtime",
+            reasons=("torch runtime not installed (torch-free venv)",),
             justification=(
-                "the inverse gate: this one asserts the error message shown "
-                "when fastembed is absent, so it cannot run where it is present"),
+                "the parity test compares the ONNX runtime with the torch one, "
+                "so it needs both; an environment built for the ONNX-only "
+                "bundle has no torch. CI installs both and runs it. (The ONNX "
+                "encoder no longer wraps fastembed, so the four approvals that "
+                "named it are gone: those tests now run everywhere "
+                "onnxruntime is installed, which is a declared dependency.)"),
         ),
         *[
             ApprovedSkip(

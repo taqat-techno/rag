@@ -400,11 +400,19 @@ def index_file(
     project_id: str,
     file_path: Path,
     relative_path: str,
-    chunk_size: int = 400,
-    chunk_overlap: int = 100,
+    chunk_size: int | None = None,
+    chunk_overlap: int | None = None,
     secret_allowlist: tuple[str, ...] = (),
+    window_stats: dict | None = None,
 ) -> int:
     """Index a single file: chunk -> embed -> upsert.
+
+    ``chunk_size`` / ``chunk_overlap`` are real tokens of the embedding model;
+    ``None`` means the model window and the default overlap (``chunking/budget``).
+    ``window_stats``, when given, accumulates ``chunks_over_window`` and
+    ``truncated_tokens`` for the chunks actually embedded — what the encoder
+    would silently drop. Both must stay 0; the run reports them rather than
+    assuming it.
 
     Secret-bearing files are skipped here too (defense in depth — the scanner
     already excludes them at discovery), so their contents never reach Qdrant.
@@ -432,6 +440,17 @@ def index_file(
     # Source-class + secret redaction — the ONE authoritative hygiene step,
     # shared with the service (owner) index path so neither can be bypassed.
     apply_source_class_and_redaction(chunks, relative_path)
+
+    if window_stats is not None:
+        from ragtools.chunking.budget import window_report
+
+        # recount=True: redaction above may have changed the text since the
+        # chunker counted it, and this must describe what is embedded.
+        report = window_report(chunks, recount=True)
+        window_stats["chunks_over_window"] = (
+            window_stats.get("chunks_over_window", 0) + report.over_window)
+        window_stats["truncated_tokens"] = (
+            window_stats.get("truncated_tokens", 0) + report.truncated_tokens)
 
     # Encode the enriched text (with heading prefix) for embedding
     texts = [chunk.text for chunk in chunks]
@@ -492,6 +511,8 @@ def run_full_index(
         stats = {
             "files_indexed": 0,
             "chunks_indexed": 0,
+            "chunks_over_window": 0,
+            "truncated_tokens": 0,
             "projects": set(),
         }
 
@@ -509,6 +530,7 @@ def run_full_index(
                 chunk_size=settings.chunk_size,
                 chunk_overlap=settings.chunk_overlap,
                 secret_allowlist=tuple(settings.secret_allowlist),
+                window_stats=stats,
             )
             stats["files_indexed"] += 1
             stats["chunks_indexed"] += count
@@ -599,6 +621,8 @@ def run_incremental_index(
         "skipped": 0,
         "deleted": 0,
         "chunks_indexed": 0,
+        "chunks_over_window": 0,
+        "truncated_tokens": 0,
         "projects": set(),
     }
 
@@ -646,6 +670,7 @@ def run_incremental_index(
             chunk_size=settings.chunk_size,
             chunk_overlap=settings.chunk_overlap,
             secret_allowlist=tuple(settings.secret_allowlist),
+            window_stats=stats,
         )
 
         state.update(

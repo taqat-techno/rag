@@ -468,8 +468,11 @@ class Settings(BaseSettings):
     embedding_dim: int = 384
 
     # Chunking
-    chunk_size: int = 400
-    chunk_overlap: int = 100
+    # Real tokens of the embedding model, measured on the text that is embedded.
+    # 256 is all-MiniLM-L6-v2's window; a larger value is capped to the model's
+    # window at chunk time (chunking/budget.Budget), never silently truncated.
+    chunk_size: int = 256
+    chunk_overlap: int = 64
 
     # File support — OPT-IN. When False (default), only documentation
     # (md/README/text) is indexed, preserving the pre-2.6 documentation-only

@@ -2121,8 +2121,12 @@ def update_config(req: ConfigUpdateRequest, request: Request = None):
     updates = {}
 
     if req.chunk_size is not None:
-        if not (100 <= req.chunk_size <= 2000):
-            errors.append("chunk_size must be 100-2000")
+        # Lower bound is the smallest chunk that can hold a header and content
+        # (chunking/budget.Budget). The upper bound stays permissive so a config
+        # written before 3.6.0 (400) still saves; anything above the model's
+        # window is capped to the window when chunking.
+        if not (32 <= req.chunk_size <= 2000):
+            errors.append("chunk_size must be 32-2000")
         else:
             updates["chunk_size"] = req.chunk_size
 

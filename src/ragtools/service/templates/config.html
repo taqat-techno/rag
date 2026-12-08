@@ -40,8 +40,8 @@
                     <div class="card-header">Indexing</div>
                     <div class="form-group">
                         <label class="form-label" for="cfg-chunk-size">Chunk size</label>
-                        <input type="number" name="chunk_size" id="cfg-chunk-size" class="form-input" min="100" max="2000">
-                        <small class="hint">Target tokens per chunk.</small>
+                        <input type="number" name="chunk_size" id="cfg-chunk-size" class="form-input" min="32" max="2000">
+                        <small class="hint">Target tokens per chunk, counted the way the embedding model counts them. Values above the model's limit (256) are capped to it.</small>
                     </div>
                     <div class="form-group">
                         <label class="form-label" for="cfg-chunk-overlap">Chunk overlap</label>
