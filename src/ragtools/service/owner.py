@@ -224,6 +224,43 @@ AVAILABILITY_STALE = "stale_searchable"
 AVAILABILITY_STORAGE_DOWN = "storage_unavailable"
 
 
+def reindex_notice(mode: str, pending: list, total: int, *,
+                   per_project: bool = True) -> str:
+    """The sentence shown to a user whose index predates hybrid search.
+
+    Empty when there is nothing to say: fusion is off (``dense`` was chosen, so
+    dense-only is the answer that was asked for), or every collection already
+    carries the lexical vector. One wording, used by the dashboard, ``rag
+    status`` and the MCP ``index_status`` tool, so the three cannot drift.
+
+    THE REMEDY DEPENDS ON THE LAYOUT, and the first draft of this sentence
+    told every user to rebuild. Under ``per_project`` a rebuild indexes each
+    project into a NEW collection and swaps it in, so it gains the lexical
+    vector. Under ``shared`` a rebuild re-indexes inside the one collection that
+    already exists (:meth:`QdrantOwner._rebuild_project_in_place`) and the
+    collection stays exactly as it was created — the instruction would have
+    cost the user an hour and changed nothing. The only supported operation
+    that creates new collections for a shared install is the layout change.
+    ``tests/test_reindex_notice.py`` runs both remedies for real.
+    """
+    if mode != "hybrid" or not pending:
+        return ""
+    scope = ("The index" if total <= 1 else
+             f"{len(pending)} of {total} collections")
+    verb = "was" if total <= 1 or len(pending) == 1 else "were"
+    what = (f"{scope} {verb} built before 3.6.0 and cannot use the new search "
+            f"ranking (meaning plus exact words). Search still works as it did "
+            f"before the upgrade. ")
+    if per_project:
+        return what + ("Run a full rebuild to enable it: `rag rebuild`, or "
+                       "Rebuild in the admin panel.")
+    return what + ("A rebuild does not change this for the shared layout. To "
+                   "enable it, switch to one collection per project: `rag "
+                   "storage strategy per_project`. That re-indexes every "
+                   "project and keeps the current index until `rag storage "
+                   "reclaim`.")
+
+
 def _availability(live_points: int | None, summary: dict, migration: dict | None,
                   freshness_level: str = "") -> str:
     """One word for "can this index answer a question right now?".
@@ -2582,11 +2619,22 @@ class QdrantOwner:
         """
         mode = (getattr(self._settings, "retrieval_mode", "dense") or "dense").strip().lower()
         flags = [c.get("lexical") for c in collections]
+        # WHICH ones, not only how many. An install upgraded to 3.6.0 keeps
+        # every collection it had, none of them can gain the lexical vector in
+        # place, and until this was added the only trace of that was a count
+        # in a JSON payload: the user upgraded for better search, got the
+        # search they already had, and nothing anywhere said why.
+        pending = [c.get("project") or c.get("name") or "?"
+                   for c in collections if c.get("lexical") is False]
         return {
             "mode": mode,
             "hybrid_collections": sum(1 for f in flags if f is True),
             "dense_only_collections": sum(1 for f in flags if f is False),
             "unknown_collections": sum(1 for f in flags if f is None),
+            "reindex_needed": mode == "hybrid" and bool(pending),
+            "reindex_pending": pending if mode == "hybrid" else [],
+            "notice": reindex_notice(mode, pending, len(flags),
+                                     per_project=self._router.is_per_project),
         }
 
     def _existing_collections(self) -> set | None:

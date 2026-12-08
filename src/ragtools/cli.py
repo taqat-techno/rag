@@ -293,6 +293,10 @@ def status():
             table.add_row("Projects", ", ".join(data.get("projects", [])) or "none")
             table.add_row("Last indexed", data.get("last_indexed") or "never")
             console.print(table)
+            _notice = (data.get("retrieval") or {}).get("notice") or ""
+            if _notice:
+                console.print(f"[yellow]Note:[/yellow] {_notice}", markup=True,
+                              highlight=False)
         except Exception as e:
             console.print(f"[red]Status check via service failed:[/red] {e}")
             raise typer.Exit(1)

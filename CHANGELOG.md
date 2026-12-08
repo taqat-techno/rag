@@ -17,10 +17,19 @@ against a real 23-project index (270,078 chunks): the right file was in the
 first 10 results for 90.2% of queries, against 83.3% on 3.5.3; for exact code
 symbols, 97.6% against 87.8%.
 
-**An existing index keeps working unchanged and gets none of this until it is
-re-indexed in full** (`rag rebuild`, or Rebuild in the admin panel). The lexical
-half of a collection cannot be added in place, so collections built before
-3.6.0 are searched exactly as before.
+**An existing index keeps working unchanged and gets none of this until its
+collections are re-created.** The lexical half of a collection cannot be added
+in place, so collections built before 3.6.0 are searched exactly as before. The
+dashboard, `rag status` and the MCP `index_status` tool now say so, and say
+which of two things to do:
+
+- **One collection per project** (`collection_strategy = "per_project"`): run a
+  full rebuild (`rag rebuild`, or Rebuild in the admin panel). A rebuild builds
+  each project into a new collection and swaps it in.
+- **Shared layout** (the default): a rebuild does **not** help, because it
+  re-indexes inside the one existing collection. Switch layout with
+  `rag storage strategy per_project`, which re-indexes into new collections and
+  keeps the current index until `rag storage reclaim`.
 
 ### Added
 

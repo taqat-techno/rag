@@ -161,7 +161,13 @@ engine: a pinned native `qdrant.exe` that ragtools itself starts and owns on
     consumers treat `score` and `confidence` as a contract.
   - **A collection built before 3.6.0 has no sparse vector and one cannot be
     added in place.** Such a collection is searched dense-only, silently and
-    correctly; it becomes hybrid only after a full re-index.
+    correctly. It becomes hybrid only when the collection is RE-CREATED, and
+    which operation does that depends on the layout: under `per_project` a
+    rebuild builds a new collection and swaps it in; under `shared` a rebuild
+    re-indexes in place and changes nothing, so the only route is the layout
+    change (`rag storage strategy per_project`). `owner.reindex_notice` is the
+    one wording of this, and `tests/test_reindex_notice.py` runs both for real.
+    Do not tell a user to "rebuild" without knowing the layout.
   - **`dense` on a 3.6.0-chunked index is a degraded mode, not the old
     behaviour.** Measured on real data: first-10 hit rate 80.0% against 83.3%
     for 3.5.3. The smaller chunks need the lexical leg.
