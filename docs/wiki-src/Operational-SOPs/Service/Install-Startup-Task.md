@@ -32,9 +32,9 @@ None.
 ```
 rag service install
 ```
-Creates (or replaces) the Task Scheduler task `\RAGTools\Service`, which runs `ragw.exe service run --host <service_host> --port <service_port> --profile installed` at your logon, after a delay (`--delay`, default 30 s). `ragw.exe` is the windowless sibling of `rag.exe`, so no console appears at login. The task restarts the service on failure (every 1 min, up to 3 times) and has no execution time limit. Registering also deletes superseded registrations: the v2 `RAGTools Service` / `RAGTools Watchdog` tasks and the `RAGTools.vbs` Startup-folder script. The config key `startup_enabled` is not consulted.
+Creates (or replaces) the Task Scheduler task `\RAGTools\Service`, which runs `ragw.exe service run --host <service_host> --port <service_port> --profile installed` at your logon, after a delay (`--delay`, default 30 s). `ragw.exe` is the windowless sibling of `rag.exe`, so no console appears at login. The task restarts the service on failure (every 1 min, up to 3 times) and has no execution time limit. Registering also deletes superseded registrations: the v2 `RAGTools Service` / `RAGTools Watchdog` tasks and the `RAGTools.vbs` Startup-folder script. It also records `[startup] enabled = true` in the config (see Unregister for why).
 
-> The command's console output still prints `Task name: RAGTools Service` and `Command: python -m ragtools.service.run --from-scheduler`. Those lines are stale; the registered task is the one described above. It also prints "installed" even when registration failed — verify with the step below.
+The command prints the task name and command it actually registered, read back from the OS. If registration fails it says so and exits with code 1 (before 3.5.4 it printed "installed" regardless, with a stale task name and command).
 
 The tray icon has its own task, `\RAGTools\Tray` (`rag tray install`). The Windows installer registers both when "Start automatically on Windows login" is ticked.
 
@@ -51,7 +51,7 @@ rag service uninstall
 ```
 Removes the service task (and any legacy registrations), and removes the `\RAGTools` folder once it is empty. Does not stop a running service — use [Start and Stop](Operational-SOPs-Service-Start-and-Stop-Service) for that.
 
-> **The packaged service re-registers itself.** On every start, an installed service that finds no current registration registers one. So after `rag service uninstall`, the task comes back the next time the service starts. There is currently no setting that disables this.
+It also records `[startup] enabled = false` in the config, so the removal sticks. A packaged service registers a missing task when it starts **unless** that key is `false`: with the key unset (a fresh install that never decided) it still self-registers on first boot. The Windows installer writes `false` when "Start automatically on Windows login" is left unticked. `rag service install` turns autostart back on. (Through 3.5.3 the key was never read, so a removed task came back at the next service start.)
 
 ## Validation / expected result
 - Task visible at `\RAGTools\Service` in Task Scheduler.
@@ -68,13 +68,13 @@ Removes the service task (and any legacy registrations), and removes the `\RAGTo
 | `rag doctor` shows `Login startup WARN` | More than one registration (e.g. a leftover v2 task or `.vbs`) | `rag service install` removes the legacy ones. |
 
 ## Recovery / rollback
-- `rag service uninstall` removes the task.
-- Manual removal: `schtasks /Delete /TN "\RAGTools\Service" /F`.
+- `rag service uninstall` removes the task and keeps it removed.
+- Manual removal: `schtasks /Delete /TN "\RAGTools\Service" /F`. On a packaged install, also set `[startup] enabled = false` in the config, or the service re-registers the task at its next start.
 
 ## Related code paths
 - `src/ragtools/service/startup.py` — product-level registration spec (command, delay, profile).
 - `src/ragtools/platform/windows.py` — task XML, legacy sweep, `\RAGTools\Service` / `\RAGTools\Tray`.
-- `src/ragtools/service/run.py` — self-registration on packaged start.
+- `src/ragtools/service/run.py` — `_ensure_autostart`: self-registration on packaged start, skipped when `startup_enabled` is `false`.
 
 ## Related commands
 - `rag service install [--delay N] / uninstall / status`, `rag tray install / uninstall`, `rag doctor`.

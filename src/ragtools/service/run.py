@@ -56,6 +56,37 @@ def setup_logging(settings: Settings) -> None:
         root.addHandler(stderr_handler)
 
 
+def _ensure_autostart(settings: Settings, logger: logging.Logger) -> None:
+    """Self-register the login task on a packaged install, unless opted out."""
+    # Idempotent — skips if already installed. Only the packaged/installed app
+    # registers: dev/source mode must never overwrite the installed launcher
+    # with a venv path.
+    try:
+        from ragtools.config import is_packaged
+        # Self-register autostart on first packaged boot, on every platform.
+        if is_packaged():
+            from ragtools.service.startup import install_task, is_task_installed
+
+            if settings.startup_enabled is False:
+                # An explicit opt-out (`rag service uninstall`, or the
+                # installer's autostart box left unticked). Re-registering a
+                # missing task on every start is what made autostart
+                # impossible to turn off (#56). Unset (None) still
+                # self-registers on first boot.
+                logger.info("Startup auto-registration skipped: autostart is turned off ([startup] enabled = false)")
+            elif not is_task_installed():
+                if install_task(settings, delay_seconds=settings.startup_delay):
+                    logger.info("Auto-registered login startup task (delay=%ds)", settings.startup_delay)
+                    from ragtools.service.activity import log_activity
+                    log_activity("success", "startup", "Auto-registered login startup task")
+                else:
+                    logger.warning("Auto-registration of the login startup task failed; see the error above")
+        else:
+            logger.info("Startup auto-registration skipped: running from source (dev mode)")
+    except Exception as e:
+        logger.warning("Failed to auto-register startup task (non-fatal): %s", e)
+
+
 def _post_startup(settings: Settings, from_scheduler: bool) -> None:
     """Run post-startup tasks: auto-register startup/watchdog, toast, sync, browser.
 
@@ -66,25 +97,7 @@ def _post_startup(settings: Settings, from_scheduler: bool) -> None:
     """
     logger = logging.getLogger("ragtools.service")
 
-    # Auto-register Windows startup task (idempotent — skips if already installed)
-    # Only the packaged/installed app should write to the Windows Startup folder.
-    # Dev/source mode must never overwrite the installed launcher with a venv path.
-    try:
-        import sys as _sys
-        from ragtools.config import is_packaged
-        # Self-register autostart on first packaged boot, on every platform.
-        if is_packaged():
-            from ragtools.service.startup import install_task, is_task_installed
-
-            if not is_task_installed():
-                install_task(settings, delay_seconds=settings.startup_delay)
-                logger.info("Auto-registered Windows startup task (delay=%ds)", settings.startup_delay)
-                from ragtools.service.activity import log_activity
-                log_activity("success", "startup", "Auto-registered Windows login startup task")
-        else:
-            logger.info("Startup auto-registration skipped: running from source (dev mode)")
-    except Exception as e:
-        logger.warning("Failed to auto-register startup task (non-fatal): %s", e)
+    _ensure_autostart(settings, logger)
 
     # The watchdog task is gone: restart-on-failure is a native capability of
     # Task Scheduler, systemd and launchd, so a bespoke polling task was one

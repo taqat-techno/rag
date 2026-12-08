@@ -20,7 +20,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Literal, Tuple, Type
+from typing import Any, Literal, Optional, Tuple, Type
 
 from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource
@@ -519,7 +519,11 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
 
     # Startup
-    startup_enabled: bool = False
+    # Tri-state ([startup] enabled): None = never decided, so a packaged
+    # service self-registers autostart on first boot; True/False are written by
+    # `rag service install` / `rag service uninstall` (and the installer), and
+    # False stops the service re-registering a removed task (#56).
+    startup_enabled: Optional[bool] = None
     startup_delay: int = 30
     startup_open_browser: bool = False
 
