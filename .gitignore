@@ -66,3 +66,7 @@ coverage.xml
 htmlcov/
 junit-*.xml
 /engine/
+
+# The real retrieval evaluation set holds business queries; it lives outside
+# the repository and must never be committed.
+.claude/eval/
