@@ -50,6 +50,9 @@ Changed).
   removed login task on every start, and the installer's "Start automatically"
   box was overridden on first boot. `rag service uninstall` and an unticked
   installer box now record the opt-out, and the service respects it.
+  Uninstalling the app is not that choice: the uninstaller removes the task
+  with `rag service uninstall --keep-config` and leaves `config.toml`
+  byte-for-byte unchanged (#63).
 - **Implicit search scope on case-sensitive volumes and network paths**
   (`/api/scope`, added in 3.5.3). Folder case is judged by the filesystem
   (device + inode), not by the platform. A network (UNC) or relative `cwd` is
