@@ -216,8 +216,11 @@ Filename: "{app}\ragw.exe"; Parameters: "tray"; StatusMsg: "Starting tray icon..
 [UninstallRun]
 ; Stop service before uninstall
 Filename: "{app}\rag.exe"; Parameters: "service stop"; Flags: runhidden; RunOnceId: "StopService"
-; Remove scheduled task
-Filename: "{app}\rag.exe"; Parameters: "service uninstall"; Flags: runhidden; RunOnceId: "RemoveTask"
+; Remove scheduled task. --keep-config: removing the product is not choosing
+; "autostart off", and a silent uninstall must leave config.toml untouched.
+; Without it, `service uninstall` records `[startup] enabled = false` (#56) and
+; verify_real_uninstall.py's byte-for-byte config check fails.
+Filename: "{app}\rag.exe"; Parameters: "service uninstall --keep-config"; Flags: runhidden; RunOnceId: "RemoveTask"
 ; Remove tray autostart (symmetric with [Run] tray install)
 Filename: "{app}\rag.exe"; Parameters: "tray uninstall"; Flags: runhidden; RunOnceId: "RemoveTrayTask"
 
