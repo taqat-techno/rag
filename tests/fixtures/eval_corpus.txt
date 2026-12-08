@@ -1,0 +1,317 @@
+Synthetic evaluation corpus for scripts/eval_retrieval.py.
+
+Every project, file, name, number and date below is invented for the
+evaluation harness. Nothing here describes a real system. Each section that
+starts with a "=== FILE: <project>/<relative path> ===" line is written out as
+that file by eval_retrieval.materialize_corpus; text before the first marker
+(this paragraph) is ignored.
+
+The labels that ask about these files are in eval_synthetic.jsonl. Change a
+file here and the baseline in eval_synthetic_baseline.json must be re-recorded.
+
+=== FILE: orbit_planner/README.md ===
+# Orbit Planner
+
+Orbit Planner schedules observation windows for a small network of hobby
+telescopes. Volunteers submit targets; the planner assigns each target a slot
+on a telescope that can see it, and tells the volunteer when to expect images.
+
+## Architecture
+
+The planner is three processes. The intake API accepts target requests and
+writes them to a queue. The allocator reads the queue every five minutes and
+solves the assignment as a weighted matching between targets and free slots.
+The notifier sends each volunteer a summary of what was scheduled.
+
+## Visibility model
+
+A target is visible from a site when its altitude stays above 25 degrees for
+at least twenty minutes inside astronomical darkness. The allocator never
+books a slot during a full moon for targets fainter than magnitude 12.
+
+## Local setup
+
+Install Python 3.12, create a virtual environment and run `make dev`. The
+development stack uses SQLite and a fake telescope driver called `simscope`
+that returns noise images instantly.
+
+=== FILE: orbit_planner/docs/changelog.md ===
+# Changelog
+
+## 2.4.0 — 2025-03-14
+
+Weather-aware scheduling. The allocator now skips slots whose cloud forecast
+exceeds 60 percent and re-queues the affected targets.
+
+## 2.3.1 — 2025-01-22
+
+Fixed a crash in the notifier when a volunteer had no e-mail address on file.
+
+## 2.3.0 — 2024-11-05
+
+Added priority tiers. Research targets outrank outreach targets when two
+requests compete for the same slot.
+
+## 2.2.0 — 2024-08-19
+
+First release with multi-site support: Kestrel Ridge and Lowmoor Field.
+
+=== FILE: orbit_planner/docs/incidents.md ===
+# Incident log
+
+## ORB-4041 — allocator stalled
+
+On 2025-02-09 the allocator stopped picking up new requests for six hours.
+The queue consumer had lost its lease and never re-acquired it. Fix: the
+consumer now renews its lease every 30 seconds and exits when renewal fails,
+so the supervisor restarts it.
+
+## ORB-4107 — duplicate notifications
+
+Volunteers received the same schedule e-mail twice after a notifier restart.
+The notifier now records a delivery id before sending and skips ids it has
+already recorded.
+
+## ORB-4230 — wrong time zone in summaries
+
+Summaries showed times in UTC instead of the volunteer's local zone. The
+template now converts with the zone stored on the volunteer profile.
+
+=== FILE: orbit_planner/docs/adr/adr-007-slot-cache.md ===
+# ADR-007: Cache free slots in memory
+
+Status: accepted on 2024-10-02.
+
+## Context
+
+Computing free slots for every telescope on every allocator pass took four
+minutes on the largest site and delayed the whole queue.
+
+## Decision
+
+Keep the free-slot table in memory and invalidate a telescope's entry only
+when one of its bookings changes. The table is rebuilt from the database when
+the allocator starts.
+
+## Consequences
+
+Allocator passes take seconds instead of minutes. A crash loses nothing,
+because the table is derived data and is rebuilt on start.
+
+=== FILE: orbit_planner/docs/guide_ar.md ===
+# دليل المتطوعين
+
+## كيف أطلب رصد هدف
+
+اكتب اسم الهدف السماوي وإحداثياته في نموذج الطلب، ثم اختر أولوية الطلب.
+يقوم المخطط بحجز نافذة رصد على تلسكوب يرى الهدف ويرسل لك موعد الصور.
+
+## متى تصل الصور
+
+تصل الصور عادة خلال يومين من موعد الرصد. إذا كانت السماء غائمة يعاد جدولة
+الطلب تلقائيا إلى أقرب ليلة صافية.
+
+=== FILE: ledger_service/README.md ===
+# Ledger Service
+
+Ledger Service records settlements from card processors and reconciles them
+against the invoices issued by the billing team. It exposes a small HTTP API
+for invoice drafts and a nightly reconciliation job.
+
+## Reconciliation
+
+Every night the job loads the day's settlement batches, matches each
+settlement to an open invoice by reference and amount, and marks the rest as
+exceptions for a human to review. A match tolerates a drift of a few cents to
+absorb rounding by the processor.
+
+## Currency handling
+
+Amounts are stored as integer minor units. Conversion between currencies uses
+the daily rate table; rates are cached for one hour.
+
+=== FILE: ledger_service/ledger/reconcile.py ===
+"""Nightly reconciliation of settlement batches against open invoices."""
+
+from dataclasses import dataclass
+
+MAX_DRIFT_CENTS = 3
+EXCEPTION_QUEUE = "ledger.exceptions"
+
+
+@dataclass
+class Settlement:
+    reference: str
+    amount_minor: int
+    currency: str
+
+
+class LedgerReconciler:
+    """Matches settlements to invoices and queues whatever does not match."""
+
+    def __init__(self, invoices, queue):
+        self.invoices = invoices
+        self.queue = queue
+
+    def match_settlements(self, batch):
+        """Return (matched, exceptions) for one settlement batch."""
+        matched, exceptions = [], []
+        for settlement in batch:
+            invoice = self.invoices.find_open(settlement.reference)
+            if invoice and abs(invoice.amount_minor - settlement.amount_minor) <= MAX_DRIFT_CENTS:
+                matched.append((settlement, invoice))
+            else:
+                exceptions.append(settlement)
+        return matched, exceptions
+
+    def publish_exceptions(self, exceptions):
+        """Send unmatched settlements to the review queue."""
+        for settlement in exceptions:
+            self.queue.put(EXCEPTION_QUEUE, settlement.reference)
+
+=== FILE: ledger_service/ledger/currency.py ===
+"""Currency conversion with a cached daily rate table."""
+
+import time
+
+RATE_CACHE_TTL_SECONDS = 3600
+_cache = {}
+
+
+def load_daily_rates(source):
+    """Fetch today's rate table from the configured source."""
+    return source.fetch_rates()
+
+
+def convert_amount(amount_minor, from_currency, to_currency, source):
+    """Convert an integer minor-unit amount between currencies."""
+    if from_currency == to_currency:
+        return amount_minor
+    now = time.time()
+    cached = _cache.get("rates")
+    if cached is None or now - cached[0] > RATE_CACHE_TTL_SECONDS:
+        cached = (now, load_daily_rates(source))
+        _cache["rates"] = cached
+    rates = cached[1]
+    return round(amount_minor * rates[to_currency] / rates[from_currency])
+
+=== FILE: ledger_service/api/invoices.ts ===
+// HTTP handlers for invoice drafts.
+
+export interface InvoiceDraft {
+  customerId: string;
+  lines: { description: string; amountMinor: number }[];
+  currency: string;
+}
+
+export function validateDraft(draft: InvoiceDraft): string[] {
+  const problems: string[] = [];
+  if (!draft.customerId) problems.push("customerId is required");
+  if (draft.lines.length === 0) problems.push("an invoice needs at least one line");
+  return problems;
+}
+
+export async function createInvoice(draft: InvoiceDraft): Promise<{ id: string }> {
+  const problems = validateDraft(draft);
+  if (problems.length) {
+    throw new Error(problems.join("; "));
+  }
+  return { id: `inv_${Date.now()}` };
+}
+
+=== FILE: ledger_service/config/ledger.yaml ===
+reconciliation:
+  schedule: "02:30"
+  max_drift_cents: 3
+  exception_queue: ledger.exceptions
+
+rates:
+  provider: central-bank-feed
+  cache_ttl_seconds: 3600
+
+retention:
+  settlement_batches_days: 400
+
+=== FILE: ledger_service/db/schema.sql ===
+-- Settlement batches as delivered by each card processor.
+CREATE TABLE settlement_batches (
+    id INTEGER PRIMARY KEY,
+    processor TEXT NOT NULL,
+    received_at TIMESTAMP NOT NULL,
+    total_minor INTEGER NOT NULL
+);
+
+-- Unmatched settlements awaiting human review.
+CREATE TABLE reconciliation_exceptions (
+    id INTEGER PRIMARY KEY,
+    batch_id INTEGER NOT NULL REFERENCES settlement_batches(id),
+    reference TEXT NOT NULL,
+    reason TEXT NOT NULL
+);
+
+=== FILE: greenhouse_ops/README.md ===
+# Greenhouse Operations Handbook
+
+This handbook is for the night crew of the Fernhill glasshouses. It covers the
+irrigation schedule, the sensor network, and what to do when an alarm fires.
+
+## Irrigation schedule
+
+Benches A to D are watered at 05:00 and 17:00. Seedling benches get a short
+mist cycle every two hours between 08:00 and 18:00. Watering is skipped when
+the soil moisture probe on a bench reads above 70 percent.
+
+## Sensor network
+
+Each bench has a soil moisture probe and the house has two air sensors for
+temperature and humidity. Readings are sent every minute to the controller in
+the pump room.
+
+=== FILE: greenhouse_ops/maintenance.md ===
+# Maintenance log
+
+## 2025-04-02 — pump GH-PUMP-220 replaced
+
+The main irrigation pump GH-PUMP-220 seized after a bearing failure. It was
+replaced with a spare of the same model; the old unit went back to the vendor.
+
+## 2025-05-18 — filter housing cleaned
+
+The sand filter before the mist line was back-flushed and its housing seal
+replaced. Pressure returned to 2.1 bar.
+
+## 2025-06-30 — controller firmware 4.2
+
+The pump-room controller was updated to firmware 4.2, which adds a dry-run
+cut-off for every pump.
+
+=== FILE: greenhouse_ops/alarms.md ===
+# Alarm responses
+
+## ALM-12 — low line pressure
+
+Pressure on the main line fell below 1.2 bar. Check the sand filter first; a
+blocked filter is the usual cause. If the filter is clean, check the pump.
+
+## ALM-31 — high house temperature
+
+Air temperature rose above 32 degrees. Open the roof vents fully and start
+the extraction fans. If it keeps rising, call the duty grower.
+
+## ALM-47 — probe offline
+
+A soil moisture probe stopped reporting. Watering for that bench falls back
+to the timer schedule until the probe is replaced.
+
+=== FILE: greenhouse_ops/safety_ar.md ===
+# تعليمات السلامة
+
+## التعامل مع المبيدات
+
+ارتد القفازات والكمامة قبل فتح خزانة المبيدات. لا تخلط مادتين في وعاء واحد.
+اغسل يديك جيدا بعد الانتهاء وسجل الكمية المستخدمة في الدفتر.
+
+## انقطاع الكهرباء
+
+عند انقطاع الكهرباء تتوقف المضخات. شغل المولد الاحتياطي من غرفة المضخات
+وتأكد من عودة ضغط الخط الرئيسي قبل مغادرة الصوبة.

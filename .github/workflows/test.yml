@@ -84,5 +84,15 @@ jobs:
           python scripts/check_no_silent_skips.py
           --suite full-suite --junit junit-suite.xml
 
+      - name: Retrieval evaluation gate (synthetic set, both layouts)
+        # The pytest suite above already fails on a regression
+        # (tests/test_eval.py). This step prints the per-group delta table in
+        # the log, so a reviewer sees WHAT moved without re-running anything.
+        # Re-record tests/fixtures/eval_synthetic_baseline.json only for a
+        # change that is meant to move the numbers, and say so in the PR.
+        run: |
+          python scripts/eval_retrieval.py --synthetic --layout per_project --compare tests/fixtures/eval_synthetic_baseline.json
+          python scripts/eval_retrieval.py --synthetic --layout shared --compare tests/fixtures/eval_synthetic_baseline.json
+
       - name: Verify CLI
         run: rag version
