@@ -67,13 +67,13 @@ The `add_project` tool (enabled by default in the MCP tool-access settings) does
 ## Failure modes
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| Project added but zero chunks indexed | Mode does not match the content (e.g. `docs` on a code-only repo); or all files matched ignore rules | `rag project mode my-notes general`; check ignore rules with the MCP tools `get_project_ignore_rules` / `preview_ignore_effect` (`rag ignore test` raises a `TypeError` in 3.5.3); adjust ignore rules. |
+| Project added but zero chunks indexed | Mode does not match the content (e.g. `docs` on a code-only repo); or all files matched ignore rules | `rag project mode my-notes general`; check ignore rules with `rag ignore test <file> --project my-notes` / `rag ignore list --project my-notes` (3.5.4+; they raise a `TypeError` in 3.5.3) or the MCP tools `get_project_ignore_rules` / `preview_ignore_effect`; adjust ignore rules. |
 | "path unavailable" warning in the activity log | Path on an offline network share or USB | Make the path reachable, or remove/disable the project. While the path is missing the watcher skips it, and an index run over all projects (including the one at service start) removes its indexed files — they are re-indexed when the path returns. |
 | "already exists" / "already configured as project" | Another project uses the id or the same folder | Choose a unique id / folder. |
 | TOML change not applied | Service was not restarted | Restart. |
 
 ## Recovery / rollback
-- `rag project remove my-notes` (asks for confirmation). With the service running this also **deletes the project's indexed data**, despite the prompt saying it is kept; offline it only removes the TOML entry.
+- `rag project remove my-notes` (asks for confirmation). With the service running this also **deletes the project's indexed data**, and the prompt says so; offline it only removes the TOML entry, and the prompt says the data is not deleted. (Through 3.5.3 the prompt said "Indexed data will be kept" in both cases.)
 - Or edit the TOML and restart.
 
 ## Related code paths

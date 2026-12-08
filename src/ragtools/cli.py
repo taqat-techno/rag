@@ -1237,47 +1237,102 @@ def service_supervise(
 def service_install(
     delay: int = typer.Option(30, "--delay", "-d", help="Startup delay in seconds"),
 ):
-    """Register to start automatically on Windows login (Task Scheduler)."""
-    from ragtools.service.startup import install_task, is_task_installed
+    """Register the service to start automatically at login."""
+    import subprocess
+    from ragtools.service.startup import autostart_command, get_task_info, install_task
     settings = _get_settings()
-    try:
-        install_task(settings, delay_seconds=delay)
-        console.print(f"[green]Startup task installed.[/green]")
-        console.print(f"  Task name: RAGTools Service")
-        console.print(f"  Trigger: at user logon (delay {delay}s)")
-        console.print(f"  Command: python -m ragtools.service.run --from-scheduler")
-        console.print(f"\nThe service will start automatically on next login.")
-    except RuntimeError as e:
-        console.print(f"[red]Install failed:[/red] {e}")
+    # install_task reports failure by returning False, never by raising; this
+    # used to catch only RuntimeError and discard the result, so a failed
+    # registration printed "installed" (#55).
+    if not install_task(settings, delay_seconds=delay):
+        console.print("[red]Install failed:[/red] the startup task was not registered. "
+                      "See the service log for the reason.")
         raise typer.Exit(1)
+    _record_autostart_choice(True)
+    # Read the registration back rather than printing literals that drift.
+    info = get_task_info() or {}
+    console.print("[green]Startup task installed.[/green]")
+    console.print(f"  Task name: {info.get('task_name', '(not found after registering)')}")
+    if info.get("method"):
+        console.print(f"  Method: {info['method']}")
+    console.print(f"  Trigger: at user logon (delay {delay}s)")
+    console.print(f"  Command: {subprocess.list2cmdline(autostart_command(settings))}")
+    console.print("\nThe service will start automatically on next login.")
 
 
 @service_app.command("uninstall")
 def service_uninstall():
-    """Remove automatic startup registration."""
+    """Remove automatic startup registration, and keep it removed."""
     from ragtools.service.startup import uninstall_task
+    # Record the choice first: a packaged service re-registered a missing task
+    # on every start, so removing it without recording why was undone at the
+    # next start (#56).
+    _record_autostart_choice(False)
     if uninstall_task():
-        console.print("[green]Startup task removed.[/green]")
+        console.print("[green]Startup task removed.[/green] "
+                      "The service will not re-register it; `rag service install` turns it back on.")
     else:
         console.print("[yellow]Failed to remove startup task.[/yellow]")
+        raise typer.Exit(1)
+
+
+def _record_autostart_choice(enabled: bool) -> None:
+    """Persist ``[startup] enabled``: the switch the service's self-registration
+    obeys (see ``service/run.py``)."""
+    from ragtools.service.pages import _update_toml_config
+    _update_toml_config("startup", {"enabled": enabled})
 
 
 # --- Watchdog (service sub-group) ---
 
+def _ignore_rules_for(settings, project_id, root):
+    """The ignore rules a scan would apply, and the folder they are rooted at.
+
+    With ``--project`` this is exactly what ``indexing/scanner.py`` builds for
+    that project: its folder, global + project patterns, and the secret
+    allowlist. Without it, a plain folder is checked against the global rules
+    only, and the output says so. (Both commands crashed with a TypeError from
+    ``_get_settings(path)`` until #52, and the folder-only form also ignored
+    project-level patterns, so it could call a skipped file "not ignored".)
+    """
+    from ragtools.ignore import IgnoreRules
+    if project_id is None:
+        return IgnoreRules(
+            content_root=root,
+            global_patterns=settings.ignore_patterns,
+            use_ragignore=settings.use_ragignore_files,
+            secret_allowlist=list(settings.secret_allowlist),
+        ), Path(root), "global rules only (pass --project to use a project's own patterns)"
+    project = next((p for p in settings.projects if p.id == project_id), None)
+    if project is None:
+        console.print(f"[red]Project '{project_id}' not found.[/red] See `rag project list`.")
+        raise typer.Exit(1)
+    combined = list(settings.ignore_patterns) + list(project.ignore_patterns or [])
+    return IgnoreRules(
+        content_root=project.path,
+        global_patterns=combined,
+        use_ragignore=settings.use_ragignore_files,
+        secret_allowlist=list(settings.secret_allowlist),
+    ), Path(project.path), f"project '{project.id}' (global + project rules)"
+
+
 @ignore_app.command("list")
 def ignore_list(
-    path: str = typer.Argument(".", help="Content root to check for .ragignore files"),
+    path: str = typer.Argument(".", help="Folder to check for .ragignore files (ignored with --project)"),
+    project: str = typer.Option(None, "--project", "-p", help="Use this project's folder and its own ignore patterns"),
 ):
     """Show all active ignore patterns grouped by layer."""
-    settings = _get_settings(path)
-    ignore_rules = _get_ignore_rules(settings, content_root=path)
+    settings = _get_settings()
+    ignore_rules, root, scope = _ignore_rules_for(settings, project, path)
     patterns = ignore_rules.get_all_patterns()
+    console.print(f"[dim]Scope: {scope}; folder: {root}[/dim]\n")
 
     console.print("[bold]Built-in defaults[/bold] (not editable):")
     for p in patterns["built-in"]:
         console.print(f"  {p}")
 
-    console.print(f"\n[bold]Global config patterns[/bold] ({len(patterns['config'])} rules):")
+    label = "Config patterns" if project else "Global config patterns"
+    console.print(f"\n[bold]{label}[/bold] ({len(patterns['config'])} rules):")
     if patterns["config"]:
         for p in patterns["config"]:
             console.print(f"  {p}")
@@ -1298,17 +1353,24 @@ def ignore_list(
 @ignore_app.command("test")
 def ignore_test(
     file_path: str = typer.Argument(..., help="File path to test"),
-    path: str = typer.Option(".", "--root", "-r", help="Content root"),
+    path: str = typer.Option(".", "--root", "-r", help="Folder the path is relative to (ignored with --project)"),
+    project: str = typer.Option(None, "--project", "-p", help="Test against this project's folder and its own ignore patterns"),
 ):
     """Check if a specific file path would be ignored and why."""
-    settings = _get_settings(path)
-    ignore_rules = _get_ignore_rules(settings, content_root=path)
+    settings = _get_settings()
+    ignore_rules, root, scope = _ignore_rules_for(settings, project, path)
 
-    reason = ignore_rules.get_reason(Path(file_path), Path(path))
+    if ignore_rules.is_secret(file_path):
+        console.print("[red]IGNORED[/red] — secret-bearing file; never indexed "
+                      "(re-include with secret_allowlist)")
+        return
+    reason = ignore_rules.get_reason(Path(file_path), root)
     if reason:
         console.print(f"[red]IGNORED[/red] — {reason}")
     else:
-        console.print(f"[green]NOT IGNORED[/green] — this file would be indexed")
+        # Not "would be indexed": the project's mode (docs/code/general) also
+        # decides which file types are read, and that is not an ignore rule.
+        console.print(f"[green]NOT IGNORED[/green] — no ignore rule matches ({scope})")
 
 
 # --- Project Subcommands ---
@@ -1444,9 +1506,20 @@ def project_remove(
         console.print(f"[yellow]Project '{project_id}' not found.[/yellow]")
         raise typer.Exit(1)
 
-    typer.confirm(f"Remove project '{project_id}'? Indexed data will be kept.", abort=True)
+    # The two paths do different things, so the prompt is chosen after knowing
+    # which one runs. The service's DELETE route deletes the project's indexed
+    # data (owner.delete_project_data); the offline path only edits the config.
+    # The prompt used to promise "Indexed data will be kept" on both (#53).
+    online = _probe_service(settings)
+    if online:
+        prompt = (f"Remove project '{project_id}'? Its indexed data will be DELETED; "
+                  "adding it back means re-indexing it.")
+    else:
+        prompt = (f"Remove project '{project_id}' from the configuration? "
+                  "The service is not running, so its indexed data is not deleted now.")
+    typer.confirm(prompt, abort=True)
 
-    if _probe_service(settings):
+    if online:
         import httpx
         try:
             r = httpx.delete(f"{_service_url(settings)}/api/projects/{project_id}", timeout=10.0)

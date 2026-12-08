@@ -138,6 +138,11 @@ Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; Value
 Filename: "cmd.exe"; Parameters: "/c mkdir ""{localappdata}\RAGTools\data"" 2>nul & mkdir ""{localappdata}\RAGTools\logs"" 2>nul"; Flags: runhidden
 ; Register startup task (ON by default)
 Filename: "{app}\rag.exe"; Parameters: "service install"; StatusMsg: "Registering startup task..."; Tasks: startup; Flags: runhidden
+; Autostart box UNTICKED: record the opt-out (`[startup] enabled = false`) and
+; remove any existing task. Must run before the service is started below — a
+; packaged service self-registers a missing task on boot unless the opt-out is
+; recorded, which is how an unticked box used to be overridden (#56).
+Filename: "{app}\rag.exe"; Parameters: "service uninstall"; StatusMsg: "Turning off automatic startup..."; Tasks: not startup; Flags: runhidden
 ; Register tray autostart (same login-startup checkbox, mirrors service install)
 Filename: "{app}\rag.exe"; Parameters: "tray install"; StatusMsg: "Registering tray autostart..."; Tasks: startup; Flags: runhidden
 ; NO watchdog step here, deliberately. v3 removed the watchdog entirely — module,

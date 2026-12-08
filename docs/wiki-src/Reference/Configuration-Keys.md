@@ -123,7 +123,7 @@ Change engine or layout with `rag storage backend â€¦` / `rag storage strategy â
 
 | Pydantic field | Env var | TOML | Default | Notes |
 |---|---|---|---|---|
-| `startup_enabled` | `RAG_STARTUP_ENABLED` | `[startup].enabled` | `false` | Whether the service auto-starts on login. Registration happens via `rag service install`. |
+| `startup_enabled` | `RAG_STARTUP_ENABLED` | `[startup].enabled` | unset | Autostart choice. Unset: a packaged service registers its login task on first boot. `false`: it never re-registers one (written by `rag service uninstall` and by the installer when its autostart box is unticked). `true`: written by `rag service install`. Through 3.5.3 the default was `false` and the key was not read. |
 | `startup_delay` | `RAG_STARTUP_DELAY` | `[startup].delay` | `30` | Seconds to wait after login before starting the service. |
 | `startup_open_browser` | `RAG_STARTUP_OPEN_BROWSER` | `[startup].open_browser` | `false` | Open the admin panel automatically after start. |
 

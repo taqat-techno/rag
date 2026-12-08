@@ -49,7 +49,7 @@ flowchart TD
 
 5. **Logging.** The service writes `{data_dir}/logs/service.log` in both modes through `SafeRotatingFileHandler` (10 MB, 3 backups), and echoes to stderr only when stderr is a terminal. The detached supervisor and service child's raw stdout/stderr go to `{data_dir}/logs/service.stdout.log`.
 
-6. **Startup integration.** On the first packaged boot the service self-registers autostart (`service/run.py:_post_startup` → `startup.install_task`) if it is not already registered; a source checkout skips auto-registration. `rag service install` registers explicitly in either mode — from source it registers the running interpreter (`python -m ragtools.cli service run ...`). The mechanism comes from the platform adapter: a Task Scheduler task on Windows, a systemd/launchd registration elsewhere.
+6. **Startup integration.** On a packaged boot the service self-registers autostart (`service/run.py:_ensure_autostart` → `startup.install_task`) if it is not already registered and `[startup] enabled` is not `false` (the opt-out `rag service uninstall` and an unticked installer box write); a source checkout skips auto-registration. `rag service install` registers explicitly in either mode — from source it registers the running interpreter (`python -m ragtools.cli service run ...`). The mechanism comes from the platform adapter: a Task Scheduler task on Windows, a systemd/launchd registration elsewhere.
 
 ## Code paths
 

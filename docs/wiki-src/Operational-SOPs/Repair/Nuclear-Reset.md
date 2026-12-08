@@ -40,7 +40,7 @@ There is no `rag reset --nuclear` command: this is a manual delete. The rag Clau
    ```
    rag service stop
    ```
-   If you also want nothing to start at the next login: `rag service uninstall` and `rag tray uninstall`. (An installed service re-registers its login task when it next starts.)
+   If you also want nothing to start at the next login: `rag service uninstall` and `rag tray uninstall`. (`rag service uninstall` records `[startup] enabled = false` in the config, which stops the service re-registering its login task. Step 3 deletes that config, so if you later start a packaged install again it self-registers on first boot; run `rag service uninstall` again then if you still want autostart off.)
 
 3. **Delete the app directory:**
    - Windows: `%LOCALAPPDATA%\RAGTools\` — e.g. `Remove-Item "$env:LOCALAPPDATA\RAGTools" -Recurse -Force`

@@ -54,7 +54,7 @@ flowchart TD
 | `rag doctor` | No | Local diagnostic; probes the service and reads its watcher status when it is up. |
 | `rag serve` | No | Starts the MCP server (stdio). |
 | `rag version` | No | Pure local. |
-| `rag ignore list / test` | No | Pure local; reads `.ragignore` + config. |
+| `rag ignore list / test` | No | Pure local; reads `.ragignore` + config. `--project <id>` uses that project's folder and its own patterns, as the scanner does. |
 
 ## Code paths
 

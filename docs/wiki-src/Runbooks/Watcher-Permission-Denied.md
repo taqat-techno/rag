@@ -16,7 +16,7 @@
 
 ## Quick check
 
-Ignore rules: `rag ignore test <path>` is **broken in 3.5.3** — it exits with `TypeError: _get_settings() takes 0 positional arguments but 1 was given` (`src/ragtools/cli.py` `ignore_test` calls `_get_settings(path)`). Until fixed, check ignore rules with the MCP tool `preview_ignore_effect(project, pattern)`, `get_project_ignore_rules(project)`, or `POST /api/projects/{id}/ignore/preview`. If the path is ignored by rules, that explains the missing index. Otherwise, a real permission issue.
+Ignore rules: `rag ignore test <path> --project <id>` checks the path against the same rules the scanner applies to that project (global + project patterns, `.ragignore` files, secret files). Without `--project` it checks global rules only. In 3.5.3 the command exits with a `TypeError`; there, use the MCP tool `preview_ignore_effect(project, pattern)`, `get_project_ignore_rules(project)`, or `POST /api/projects/{id}/ignore/preview`. If the path is ignored by rules, that explains the missing index. Otherwise, a real permission issue.
 
 ```
 rag projects

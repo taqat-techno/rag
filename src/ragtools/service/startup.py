@@ -89,6 +89,15 @@ def _spec(settings: Settings, delay_seconds: int | None = None) -> AutostartSpec
     )
 
 
+def autostart_command(settings: Settings) -> list[str]:
+    """The command line ``install_task`` registers — for display.
+
+    `rag service install` used to print a literal that had drifted from what
+    is registered (#55); it reads this instead so the two cannot disagree.
+    """
+    return list(_spec(settings).argv)
+
+
 def install_task(settings: Settings, delay_seconds: int | None = None) -> bool:
     """Register the service to start at login. Idempotent."""
     try:

@@ -46,7 +46,7 @@ prints `install_mode` (`packaged` / `source`), `version`, the service URL (port)
 | Collection layout on a clean install | `per_project` | `per_project` |
 | Logging | Rotating file `{data_dir}/logs/service.log`, 10 MB × 3 | Same file under `./data/logs/`; also echoed to stderr when run in a terminal |
 | PATH registration | Windows installer adds the program dir to the user `PATH` (optional task) | Venv-scoped |
-| Startup task | Registered by the installer; the service also re-registers it on start if missing | Not auto-registered; `rag service install` registers the venv interpreter |
+| Startup task | Registered by the installer; the service also re-registers it on start if missing, unless `[startup] enabled = false` (set by `rag service uninstall` or an unticked installer box) | Not auto-registered; `rag service install` registers the venv interpreter |
 
 `RAG_DATA_DIR` overrides the data dir in **both** modes. A source checkout never reads the installed app's config or data dir, even if they exist.
 
