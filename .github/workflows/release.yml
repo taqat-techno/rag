@@ -7,6 +7,14 @@ on:
 permissions:
   contents: write
 
+env:
+  # Which embedding runtime the bundle carries: `torch` (PyTorch +
+  # sentence-transformers, the shipped default) or `onnx` (ONNX Runtime, no
+  # PyTorch). Read by rag.spec and by the model steps below. Switching to `onnx`
+  # also needs the service to default to that runtime and `rag smoke-imports`
+  # to stop requiring sentence-transformers; see embedding/onnx_encoder.py.
+  RAG_BUILD_ENCODER: torch
+
 jobs:
   # Every job here is bounded — see the header of release-validation.yml for the
   # incident. A tag build that hangs is worse than one that fails: it holds the
@@ -59,6 +67,21 @@ jobs:
       - name: Build with model
         run: python scripts/build.py
 
+      - name: Fetch the ONNX graph (onnx builds only)
+        if: env.RAG_BUILD_ENCODER == 'onnx'
+        shell: bash
+        run: python scripts/fetch_onnx_model.py build/model_cache
+
+      - name: Ship exactly one copy of the model
+        # build.py copies the whole Hugging Face cache, which carries the
+        # weights as a snapshot file AND as blobs, and the CI cache keeps the
+        # previous revision's snapshot too. Rebuild it as the one snapshot
+        # refs/main names, then fail unless the bundle holds ONE weights file.
+        shell: bash
+        run: |
+          python scripts/slim_model_cache.py --source build/model_cache --dest dist/rag/model_cache --runtime "$RAG_BUILD_ENCODER"
+          python scripts/slim_model_cache.py --check dist/rag
+
       - name: The built binary must be the tag being released
         # Version injection has failed here before, in the direction that is
         # hardest to see: for v3.0.0-rc.2 the installer filename came from the
@@ -89,6 +112,61 @@ jobs:
         # Failing here costs a re-tag. Failing in the field cost a crash loop.
         run: python scripts/verify_bundle.py --bundle dist/rag --require-windowed --require-engine
 
+      - name: Is code signing configured?
+        # Signing is OFF unless both secrets exist; nothing about the
+        # certificate lives in the repository. Secrets cannot be read in an
+        # `if:`, so presence is decided here, once, and every signing step keys
+        # off this output. Absent secrets are a visible notice, never a failure:
+        # the release then ships unsigned, exactly as every release before it.
+        #   WINDOWS_SIGNING_CERT_PFX_BASE64  the code-signing certificate (.pfx), base64
+        #   WINDOWS_SIGNING_CERT_PASSWORD    its password
+        # Optional repository VARIABLE (not a secret):
+        #   WINDOWS_SIGNING_TIMESTAMP_URL    RFC 3161 server; DigiCert's when unset
+        id: signing
+        shell: bash
+        env:
+          HAS_PFX: ${{ secrets.WINDOWS_SIGNING_CERT_PFX_BASE64 != '' }}
+          HAS_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD != '' }}
+        run: |
+          if [ "$HAS_PFX" = "true" ] && [ "$HAS_PASSWORD" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "Code signing: enabled"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Code signing skipped::WINDOWS_SIGNING_CERT_PFX_BASE64 and WINDOWS_SIGNING_CERT_PASSWORD are not both set; rag.exe, ragw.exe and the installer ship UNSIGNED."
+          fi
+
+      - name: Prepare the signing certificate
+        if: steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_PFX_BASE64 }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP "signing.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($PFX_BASE64))
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+            Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found in the Windows SDK" }
+          "SIGNTOOL=$($signtool.FullName)" >> $env:GITHUB_ENV
+          "SIGNING_PFX=$pfx" >> $env:GITHUB_ENV
+
+      - name: Sign rag.exe and ragw.exe
+        # Before the installer is built, so the installer and the portable zip
+        # both carry the signed executables. Our two images only: the bundled
+        # engine is a third-party binary and is not ours to sign.
+        if: steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+          TIMESTAMP_URL: ${{ vars.WINDOWS_SIGNING_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+        run: |
+          foreach ($f in @("dist\rag\rag.exe", "dist\rag\ragw.exe")) {
+            & $env:SIGNTOOL sign /f $env:SIGNING_PFX /p $env:PFX_PASSWORD /fd sha256 /tr $env:TIMESTAMP_URL /td sha256 $f
+            if ($LASTEXITCODE -ne 0) { throw "signing $f failed" }
+            & $env:SIGNTOOL verify /pa $f
+            if ($LASTEXITCODE -ne 0) { throw "$f does not verify after signing" }
+          }
+
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress
 
@@ -99,6 +177,24 @@ jobs:
         run: |
           $env:PATH += ";C:\Program Files (x86)\Inno Setup 6"
           iscc /DMyAppVersion=${{ steps.version.outputs.version }} installer.iss
+
+      - name: Sign the installer
+        if: steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+          TIMESTAMP_URL: ${{ vars.WINDOWS_SIGNING_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+        run: |
+          $f = "dist\RAGTools-Setup-${{ steps.version.outputs.version }}.exe"
+          & $env:SIGNTOOL sign /f $env:SIGNING_PFX /p $env:PFX_PASSWORD /fd sha256 /tr $env:TIMESTAMP_URL /td sha256 $f
+          if ($LASTEXITCODE -ne 0) { throw "signing $f failed" }
+          & $env:SIGNTOOL verify /pa $f
+          if ($LASTEXITCODE -ne 0) { throw "$f does not verify after signing" }
+
+      - name: Remove the signing certificate
+        if: always() && steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        run: Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP "signing.pfx")
 
       - name: Create zip of portable bundle
         shell: bash
@@ -166,6 +262,19 @@ jobs:
 
       - name: Build with model
         run: python scripts/build.py
+
+      - name: Fetch the ONNX graph (onnx builds only)
+        if: env.RAG_BUILD_ENCODER == 'onnx'
+        run: python scripts/fetch_onnx_model.py build/model_cache
+
+      - name: Ship exactly one copy of the model
+        # build.py copies the whole Hugging Face cache, which carries the
+        # weights as a snapshot file AND as blobs, and the CI cache keeps the
+        # previous revision's snapshot too. Rebuild it as the one snapshot
+        # refs/main names, then fail unless the bundle holds ONE weights file.
+        run: |
+          python scripts/slim_model_cache.py --source build/model_cache --dest dist/rag/model_cache --runtime "$RAG_BUILD_ENCODER"
+          python scripts/slim_model_cache.py --check dist/rag
 
       - name: Verify the bundle before it is archived
         # The windowed-executable checks self-skip off Windows; what runs here is
@@ -250,6 +359,19 @@ jobs:
 
       - name: Build with model
         run: python scripts/build.py
+
+      - name: Fetch the ONNX graph (onnx builds only)
+        if: env.RAG_BUILD_ENCODER == 'onnx'
+        run: python scripts/fetch_onnx_model.py build/model_cache
+
+      - name: Ship exactly one copy of the model
+        # build.py copies the whole Hugging Face cache, which carries the
+        # weights as a snapshot file AND as blobs, and the CI cache keeps the
+        # previous revision's snapshot too. Rebuild it as the one snapshot
+        # refs/main names, then fail unless the bundle holds ONE weights file.
+        run: |
+          python scripts/slim_model_cache.py --source build/model_cache --dest dist/rag/model_cache --runtime "$RAG_BUILD_ENCODER"
+          python scripts/slim_model_cache.py --check dist/rag
 
       - name: Verify the bundle before it is archived
         # See the macOS job: the layered-manifest invariant applies everywhere.
