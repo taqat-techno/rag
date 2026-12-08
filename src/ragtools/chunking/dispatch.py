@@ -11,6 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ragtools.chunking.anchors import attribute_line_spans
+from ragtools.chunking.budget import Budget
 from ragtools.chunking.code import chunk_code_file
 from ragtools.chunking.config_files import chunk_config_file
 from ragtools.chunking.hygiene import filter_chunks
@@ -23,8 +24,8 @@ def chunk_file(
     file_path: Path,
     project_id: str,
     relative_path: str,
-    chunk_size: int = 400,
-    chunk_overlap: int = 100,
+    chunk_size: int | None = None,
+    chunk_overlap: int | None = None,
 ) -> list[Chunk]:
     """Chunk any supported file, routing by classification.
 
@@ -34,19 +35,29 @@ def chunk_file(
 
     Unsupported files return an empty list. ``project_id`` doubles as the
     module label stored on each chunk.
+
+    Sizes are real tokens of the embedding model, measured on ``Chunk.text``
+    (context header + body, special tokens included). ``chunk_size`` is a
+    target that is never allowed past the model window; ``None`` means the
+    window itself. ``chunk_overlap`` is in real tokens; ``None`` means
+    ``budget.DEFAULT_CHUNK_OVERLAP``. No chunk returned exceeds the window
+    (``chunking/budget.py``), and ``token_count`` is the real count.
+
+    Raises ``embedding.tokenizer.TokenizerUnavailable`` when the model's
+    tokenizer cannot be loaded: chunks are never sized by a guess.
     """
     file_path = Path(file_path)
     fc = classify_file(file_path)
     if fc is None:
         return []
+    budget = Budget(chunk_size, chunk_overlap)
 
     if fc.chunk_type == DOCUMENTATION:
         chunks = chunk_markdown_file(
             file_path=file_path,
             project_id=project_id,
             relative_path=relative_path,
-            chunk_size=chunk_size,
-            chunk_overlap=chunk_overlap,
+            budget=budget,
         )
         # markdown chunker predates the metadata fields — enrich them here.
         for c in chunks:
@@ -61,9 +72,8 @@ def chunk_file(
             project_id=project_id,
             relative_path=relative_path,
             language=fc.language,
-            chunk_size=chunk_size,
-            chunk_overlap=chunk_overlap,
             module=project_id,
+            budget=budget,
         )
     elif fc.chunk_type == CONFIG:
         chunks = chunk_config_file(
@@ -71,9 +81,8 @@ def chunk_file(
             project_id=project_id,
             relative_path=relative_path,
             language=fc.language,
-            chunk_size=chunk_size,
-            chunk_overlap=chunk_overlap,
             module=project_id,
+            budget=budget,
         )
     else:
         return []

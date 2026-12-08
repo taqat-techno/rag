@@ -12,9 +12,9 @@ import json
 import re
 from pathlib import Path
 
-from ragtools.chunking.common import build_chunk
+from ragtools.chunking.budget import Budget, finalize_chunks, split_text_counted
+from ragtools.chunking.common import HEADER_SEP, build_chunk, chunk_header
 from ragtools.chunking.languages import CONFIG
-from ragtools.chunking.metadata import estimate_tokens
 from ragtools.models import Chunk
 
 
@@ -24,11 +24,18 @@ def chunk_config_file(
     relative_path: str,
     language: str,
     *,
-    chunk_size: int = 400,
-    chunk_overlap: int = 100,
+    chunk_size: int | None = None,
+    chunk_overlap: int | None = None,
     module: str = "",
+    budget: Budget | None = None,
 ) -> list[Chunk]:
-    """Chunk a config/data file into structure-aware chunks."""
+    """Chunk a config/data file into structure-aware chunks.
+
+    Sizes are real model tokens of ``Chunk.text`` (header included); ``None`` =
+    the model window, never more. A single segment (one JSON key, one section)
+    larger than the window is split by lines, keeping its label as the heading.
+    """
+    budget = budget or Budget(chunk_size, chunk_overlap)
     module = module or project_id
     source = file_path.read_text(encoding="utf-8", errors="replace")
     if not source.strip():
@@ -42,12 +49,12 @@ def chunk_config_file(
         segments = _section_segments(source)
     else:
         # xml, dockerfile, requirements, makefile, and any fallback → line packing
-        segments = _line_segments(source, chunk_size)
+        segments = _line_segments(source)
 
     if not segments:
-        segments = _line_segments(source, chunk_size)
+        segments = _line_segments(source)
 
-    return _pack(
+    chunks = _pack(
         segments,
         project_id=project_id,
         relative_path=relative_path,
@@ -55,8 +62,9 @@ def chunk_config_file(
         module=module,
         file_name=Path(relative_path).name,
         extension=file_path.suffix.lower(),
-        chunk_size=chunk_size,
+        budget=budget,
     )
+    return finalize_chunks(chunks, budget)
 
 
 # --- segment producers: each returns list[(label, text, symbols)] ---
@@ -132,23 +140,14 @@ def _section_segments(source: str) -> list[tuple[str, str, list[str]]]:
     return segments
 
 
-def _line_segments(source: str, chunk_size: int) -> list[tuple[str, str, list[str]]]:
-    """Greedy line packing for unstructured config (xml, dockerfile, ...)."""
-    lines = source.split("\n")
-    segments: list[tuple[str, str, list[str]]] = []
-    buf: list[str] = []
-    tokens = 0
-    for line in lines:
-        lt = estimate_tokens(line)
-        if tokens + lt > chunk_size and buf:
-            segments.append(("", "\n".join(buf).strip("\n"), []))
-            buf = []
-            tokens = 0
-        buf.append(line)
-        tokens += lt
-    if buf and "\n".join(buf).strip():
-        segments.append(("", "\n".join(buf).strip("\n"), []))
-    return segments
+def _line_segments(source: str) -> list[tuple[str, str, list[str]]]:
+    """Unstructured config (xml, dockerfile, ...): blank-line-separated blocks.
+
+    Packing them into chunks — and splitting any block too large for one, by
+    lines — is :func:`_pack`'s job, in real tokens.
+    """
+    blocks = re.split(r"\n\s*\n", source)
+    return [("", b.strip("\n"), []) for b in blocks if b.strip()]
 
 
 def _pack(
@@ -160,18 +159,28 @@ def _pack(
     module: str,
     file_name: str,
     extension: str,
-    chunk_size: int,
+    budget: Budget,
 ) -> list[Chunk]:
     chunks: list[Chunk] = []
     index = 0
 
     buf_text: list[str] = []
+    buf_counts: list[int] = []
     buf_labels: list[str] = []
     buf_symbols: list[str] = []
-    buf_tokens = 0
+    sep_n = budget.body("\n\n")
+
+    def header_for(labels: list[str]) -> str:
+        headings = [lbl for lbl in labels if lbl][:4]
+        return budget.fit_header(chunk_header(language, file_name, headings))
+
+    def cost(counts: list[int], labels: list[str]) -> int:
+        h = header_for(labels)
+        prefix = f"{h}{HEADER_SEP}" if h else ""
+        return budget.specials + budget.body(prefix) + sum(counts) + sep_n * max(0, len(counts) - 1)
 
     def emit() -> None:
-        nonlocal index, buf_text, buf_labels, buf_symbols, buf_tokens
+        nonlocal index, buf_text, buf_counts, buf_labels, buf_symbols
         raw = "\n\n".join(buf_text).strip()
         if raw:
             headings = [lbl for lbl in buf_labels if lbl][:4]
@@ -187,22 +196,36 @@ def _pack(
                 module=module,
                 headings=headings,
                 symbols=_dedup(buf_symbols),
+                header=header_for(buf_labels),
             ))
             index += 1
         buf_text = []
+        buf_counts = []
         buf_labels = []
         buf_symbols = []
-        buf_tokens = 0
 
-    for label, text, symbols in segments:
-        st = estimate_tokens(text)
-        if buf_tokens + st > chunk_size and buf_text:
-            emit()
+    def add(label: str, text: str, symbols: list[str], n: int) -> None:
         buf_text.append(text)
+        buf_counts.append(n)
         if label:
             buf_labels.append(label)
         buf_symbols.extend(symbols)
-        buf_tokens += st
+
+    for (label, text, symbols), n in zip(segments, budget.body_many([t for _, t, _ in segments])):
+        own = [label] if label else []
+        if cost([n], own) > budget.size:
+            # One segment larger than a chunk: emit what is buffered, then this
+            # segment alone, split by lines under its own label.
+            emit()
+            h = header_for(own)
+            room = budget.room(f"{h}{HEADER_SEP}" if h else "")
+            for piece, pn in split_text_counted(text, room, budget, levels=("paragraph", "line")):
+                add(label, piece, symbols, pn)
+                emit()
+            continue
+        if buf_text and cost(buf_counts + [n], buf_labels + own) > budget.size:
+            emit()
+        add(label, text, symbols, n)
 
     emit()
     return chunks

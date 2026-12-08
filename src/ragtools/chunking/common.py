@@ -8,8 +8,18 @@ from __future__ import annotations
 
 import hashlib
 
-from ragtools.chunking.metadata import estimate_tokens
 from ragtools.models import Chunk
+
+#: Between a chunk's context header and its body, in ``Chunk.text``.
+HEADER_SEP = "\n\n"
+
+
+def chunk_header(language: str, file_name: str, headings: list[str] | None) -> str:
+    """The context header ``build_chunk`` prepends: ``language file_name > a > b``."""
+    header = " ".join(b for b in [language, file_name] if b)
+    if headings:
+        header = f"{header} > {' > '.join(headings)}" if header else " > ".join(headings)
+    return header
 
 
 def make_chunk_id(project_id: str, file_path: str, chunk_index: int) -> str:
@@ -42,22 +52,26 @@ def build_chunk(
     imports: list[str] | None = None,
     exports: list[str] | None = None,
     signature: str = "",
+    header: str | None = None,
 ) -> Chunk:
     """Construct a fully-populated Chunk.
 
     The embedded ``text`` field is enriched with a lightweight context header
     (``language file_name > symbol path``) so the embedding captures where the
     chunk lives, while ``raw_text`` keeps the original content for display.
+
+    ``header`` overrides the computed header: the chunkers pass the one they
+    budgeted for (see :func:`chunk_header`), so the text they measured is the
+    text that is embedded. ``token_count`` is left at 0 here and set to the real
+    count, in one batch per file, by ``budget.finalize_chunks``.
     """
     headings = headings or []
     symbols = symbols or []
 
-    header_bits = [b for b in [language, file_name] if b]
-    header = " ".join(header_bits)
-    if headings:
-        header = f"{header} > {' > '.join(headings)}" if header else " > ".join(headings)
+    if header is None:
+        header = chunk_header(language, file_name, headings)
 
-    text = f"{header}\n\n{raw_text}" if header else raw_text
+    text = f"{header}{HEADER_SEP}{raw_text}" if header else raw_text
 
     return Chunk(
         chunk_id=make_chunk_id(project_id, file_path, chunk_index),
@@ -67,7 +81,7 @@ def build_chunk(
         text=text,
         raw_text=raw_text,
         headings=headings,
-        token_count=estimate_tokens(raw_text),
+        token_count=0,
         file_name=file_name,
         extension=extension,
         language=language,

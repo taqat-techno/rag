@@ -4,10 +4,17 @@ Strategy
 --------
 Source files are split into *units* — semantically whole constructs such as a
 class, a function/method, an import block, a constant block, or a comment
-block. Units are then packed into chunks up to ``chunk_size`` tokens **without
-splitting a unit across chunks** whenever possible. Only a single unit that on
-its own exceeds the chunk size is split (line-based, with overlap), and even
-then its signature line is preserved as a prefix.
+block. Units are then packed into chunks up to the token budget **without
+splitting a unit across chunks** whenever possible. Sizes are real tokens of the
+embedding model measured on ``Chunk.text`` (context header + body, special
+tokens included), and no chunk exceeds the model window (``chunking/budget.py``).
+
+A unit that does not fit on its own is split at the finest structural boundary
+that makes it fit, with its signature repeated at the top of every continuation:
+  - a Python class → its header and one unit per method (methods stay whole);
+  - a Python function → groups of top-level body statements;
+  - a brace block (class, function, …) → member-level blocks (depth 1);
+  - anything else → lines; a single line longer than the budget → token cuts.
 
 Per language:
   - **python**  — parsed with the stdlib ``ast`` (precise: classes, methods,
@@ -27,14 +34,18 @@ from __future__ import annotations
 
 import ast
 import re
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ragtools.chunking.common import build_chunk
+from ragtools.chunking.budget import Budget, _cut_counted, finalize_chunks, pack
+from ragtools.chunking.common import HEADER_SEP, build_chunk, chunk_header
 from ragtools.chunking.languages import CODE, COMMENT
-from ragtools.chunking.metadata import estimate_tokens
 from ragtools.models import Chunk
+
+#: Marks a continuation piece of a split unit, after the repeated signature.
+_CONT_MARK = "# ... (continued)"
 
 
 @dataclass
@@ -48,6 +59,13 @@ class CodeUnit:
     chunk_type: str = CODE
     symbols: list[str] = field(default_factory=list)
     signature: str | None = None  # declaration line for function/class units
+    #: Smaller whole units this one is made of (a Python class → header +
+    #: methods). Used, in place of the unit, only when it does not fit the budget.
+    parts: list[CodeUnit] | None = None
+    #: Structural pieces of ``text`` in order (``"\n".join(segments)`` is the
+    #: text): where an oversized unit may be cut. ``None`` = derive (member
+    #: blocks for brace languages, else lines).
+    segments: list[str] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -89,11 +107,18 @@ def chunk_code_file(
     relative_path: str,
     language: str,
     *,
-    chunk_size: int = 400,
-    chunk_overlap: int = 100,
+    chunk_size: int | None = None,
+    chunk_overlap: int | None = None,
     module: str = "",
+    budget: Budget | None = None,
 ) -> list[Chunk]:
-    """Chunk a source-code file into structure-aware chunks."""
+    """Chunk a source-code file into structure-aware chunks.
+
+    ``chunk_size`` is the largest ``Chunk.text`` in real model tokens (special
+    tokens included); ``None`` = the model window, and it is never more than the
+    window. ``chunk_overlap`` is in real tokens; ``None`` = the default.
+    """
+    budget = budget or Budget(chunk_size, chunk_overlap)
     module = module or project_id
     source = file_path.read_text(encoding="utf-8", errors="replace")
     if not source.strip():
@@ -105,7 +130,7 @@ def chunk_code_file(
     if not units:
         units = _extract_generic_units(source)
 
-    return _pack_units(
+    chunks = _pack_units(
         units,
         project_id=project_id,
         relative_path=relative_path,
@@ -113,9 +138,9 @@ def chunk_code_file(
         module=module,
         file_name=Path(relative_path).name,
         extension=file_path.suffix.lower(),
-        chunk_size=chunk_size,
-        chunk_overlap=chunk_overlap,
+        budget=budget,
     )
+    return finalize_chunks(chunks, budget)
 
 
 # ---------------------------------------------------------------------------
@@ -198,7 +223,13 @@ def _extract_python_units(source: str) -> list[CodeUnit]:
 
 
 def _python_class_units(lines: list[str], source: str, node: ast.ClassDef) -> list[CodeUnit]:
-    """Return the class as one unit, or split into header + per-method units if large."""
+    """Return the class as one unit; its ``parts`` (header + methods) are used
+    in its place only when the whole class does not fit the token budget.
+
+    Whether it fits is decided at packing time, in real tokens with the context
+    header — not here, where the old code kept a class whole up to a hard-coded
+    1,200 *estimated* tokens, almost five model windows.
+    """
     class_seg = _segment(lines, node, with_decorators=True)
     class_name = node.name
     decorators = _decorator_names(node)
@@ -207,48 +238,120 @@ def _python_class_units(lines: list[str], source: str, node: ast.ClassDef) -> li
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
     ]
     symbols = [class_name] + decorators + method_names
+    sig = lines[node.lineno - 1].strip() if 0 < node.lineno <= len(lines) else None
 
-    if estimate_tokens(class_seg) <= 400 * 3:
-        # Small/medium class → keep intact (don't split methods apart).
-        return [CodeUnit(
-            text=class_seg,
-            kind="class",
-            name=class_name,
-            class_name=class_name,
-            symbols=symbols,
-            signature=lines[node.lineno - 1].strip() if 0 < node.lineno <= len(lines) else None,
-        )]
+    unit = CodeUnit(
+        text=class_seg,
+        kind="class",
+        name=class_name,
+        class_name=class_name,
+        symbols=symbols,
+        signature=sig,
+    )
+    if method_names:
+        unit.parts = _python_class_parts(lines, node, decorators, sig)
+    return [unit]
 
-    # Large class → header unit + one unit per method (methods preserved whole).
-    units: list[CodeUnit] = []
-    methods = [n for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
-    if methods:
-        header_end = methods[0].lineno - 1
-    else:
-        header_end = node.end_lineno or node.lineno
-    header_start = (node.decorator_list[0].lineno if node.decorator_list else node.lineno)
-    header_text = "\n".join(lines[header_start - 1:header_end]).strip()
-    units.append(CodeUnit(
+
+def _node_start(node: ast.AST) -> int:
+    """First line of ``node``, decorators included (1-based)."""
+    start = getattr(node, "lineno", 1)
+    decos = getattr(node, "decorator_list", None) or []
+    if decos:
+        start = min(start, decos[0].lineno)
+    return start
+
+
+def _lines_text(lines: list[str], start: int, end: int) -> str:
+    """Lines ``start..end`` (1-based, inclusive) without blank edge lines."""
+    block = lines[start - 1:end]
+    while block and not block[0].strip():
+        block.pop(0)
+    while block and not block[-1].strip():
+        block.pop()
+    return "\n".join(block)
+
+
+def _python_class_parts(
+    lines: list[str],
+    node: ast.ClassDef,
+    decorators: list[str],
+    sig: str | None,
+) -> list[CodeUnit]:
+    """Header + one unit per method, covering EVERY line of the class.
+
+    Statements between methods (attributes, nested classes) and the comments
+    above a method are kept: the previous large-class path took only the lines
+    before the first method plus the methods, and dropped the rest.
+    """
+    class_name = node.name
+    body = node.body
+    first_method = next(
+        i for i, n in enumerate(body) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+    )
+    first_start = _node_start(body[first_method])
+    header_text = _lines_text(lines, _node_start(node), first_start - 1)
+    parts: list[CodeUnit] = [CodeUnit(
         text=header_text or f"class {class_name}:",
         kind="class",
         name=class_name,
         class_name=class_name,
         symbols=[class_name] + decorators,
-        signature=lines[node.lineno - 1].strip() if 0 < node.lineno <= len(lines) else None,
-    ))
-    for m in methods:
-        units.append(_python_function_unit(lines, m, class_name=class_name))
-    return units
+        signature=sig,
+    )]
+    prev_end = first_start - 1
+    pending_start: int | None = None
+    pending_end = 0
+
+    def flush_pending() -> None:
+        nonlocal pending_start
+        if pending_start is not None:
+            text = _lines_text(lines, pending_start, pending_end)
+            if text.strip():
+                parts.append(CodeUnit(
+                    text=text, kind="class", name=class_name, class_name=class_name,
+                    symbols=[], signature=sig,
+                ))
+            pending_start = None
+
+    for stmt in body[first_method:]:
+        start = prev_end + 1  # leading comments / blank lines belong to the next unit
+        end = getattr(stmt, "end_lineno", None) or stmt.lineno
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            flush_pending()
+            parts.append(_python_function_unit(lines, stmt, class_name=class_name, start=start))
+        else:
+            if pending_start is None:
+                pending_start = start
+            pending_end = end
+        prev_end = end
+    flush_pending()
+    return parts
 
 
 def _python_function_unit(
     lines: list[str],
     node: ast.FunctionDef | ast.AsyncFunctionDef,
     class_name: str | None,
+    start: int | None = None,
 ) -> CodeUnit:
-    seg = _segment(lines, node, with_decorators=True)
+    """A function/method unit; ``segments`` group its top-level body statements.
+
+    ``start`` (1-based) extends the unit upwards over comment lines that precede
+    the definition inside a class.
+    """
+    own_start = _node_start(node)
+    start = own_start if start is None else min(start, own_start)
+    end = getattr(node, "end_lineno", None) or node.lineno
+    seg = _lines_text(lines, start, end) if start < own_start else _segment(lines, node, with_decorators=True)
     decorators = _decorator_names(node)
     sig = lines[node.lineno - 1].strip() if 0 < node.lineno <= len(lines) else None
+    # Cut points: the start of each top-level statement of the body.
+    seg_lines = seg.split("\n")
+    first_line = end - len(seg_lines) + 1  # 1-based line of seg_lines[0]
+    cuts = sorted({_node_start(s) - first_line for s in node.body if _node_start(s) > first_line})
+    bounds = [0] + [c for c in cuts if 0 < c < len(seg_lines)] + [len(seg_lines)]
+    segments = ["\n".join(seg_lines[a:b]) for a, b in zip(bounds, bounds[1:]) if a < b]
     return CodeUnit(
         text=seg,
         kind="method" if class_name else "function",
@@ -256,6 +359,7 @@ def _python_function_unit(
         class_name=class_name,
         symbols=[node.name] + decorators,
         signature=sig,
+        segments=segments,
     )
 
 
@@ -515,14 +619,38 @@ def _pack_units(
     module: str,
     file_name: str,
     extension: str,
-    chunk_size: int,
-    chunk_overlap: int,
+    budget: Budget,
 ) -> list[Chunk]:
+    """Pack units into chunks, each at most ``budget.size`` real tokens of ``Chunk.text``.
+
+    The cost of a candidate chunk is computed exactly as it will be embedded:
+    special tokens + context header + units joined by blank lines.
+    """
     chunks: list[Chunk] = []
     index = 0
 
-    buffer: list[CodeUnit] = []
-    buffer_tokens = 0
+    counts: dict[int, int] = {}
+    for u, n in zip(units, budget.body_many([u.text for u in units])):
+        counts[id(u)] = n
+    sep_n = budget.body("\n\n")
+
+    def ucount(u: CodeUnit) -> int:
+        n = counts.get(id(u))
+        if n is None:
+            n = budget.body(u.text)
+            counts[id(u)] = n
+        return n
+
+    def header_for(us: list[CodeUnit]) -> str:
+        return budget.fit_header(chunk_header(language, file_name, _headings_for(us)))
+
+    def prefix_for(us: list[CodeUnit]) -> str:
+        h = header_for(us)
+        return f"{h}{HEADER_SEP}" if h else ""
+
+    def cost(us: list[CodeUnit]) -> int:
+        return (budget.specials + budget.body(prefix_for(us))
+                + sum(ucount(u) for u in us) + sep_n * (len(us) - 1))
 
     def emit(units_in_chunk: list[CodeUnit]) -> None:
         nonlocal index
@@ -563,87 +691,139 @@ def _pack_units(
             imports=_dedup(imports),
             exports=_dedup(exports),
             signature=signature,
+            header=header_for(units_in_chunk),
         ))
         index += 1
 
+    buffer: list[CodeUnit] = []
+
     def flush() -> None:
-        nonlocal buffer, buffer_tokens
+        nonlocal buffer
         emit(buffer)
         buffer = []
-        buffer_tokens = 0
 
-    for unit in units:
-        utokens = estimate_tokens(unit.text)
+    def emit_split(unit: CodeUnit) -> None:
+        for piece in _split_oversized(unit, budget, prefix_for([unit]), language):
+            emit([piece])
+
+    queue: deque[CodeUnit] = deque(units)
+    while queue:
+        unit = queue.popleft()
+        fits_alone = cost([unit]) <= budget.size
+
+        # Too big as a whole, but made of smaller whole units (a class and its
+        # methods): use those instead — split at method boundaries.
+        if not fits_alone and unit.parts:
+            queue.extendleft(reversed(unit.parts))
+            continue
 
         # Comment/docstring blocks stay as their own chunk so chunk_type=comment
         # is preserved and isn't absorbed into adjacent code.
         if unit.chunk_type == COMMENT:
             flush()
-            if utokens > chunk_size:
-                for piece in _split_oversized(unit, chunk_size, chunk_overlap):
-                    emit([piece])
-            else:
+            if fits_alone:
                 emit([unit])
+            else:
+                emit_split(unit)
             continue
 
-        if utokens > chunk_size:
+        if not fits_alone:
             # Oversized single unit — flush buffer, then split this unit alone.
             flush()
-            for piece in _split_oversized(unit, chunk_size, chunk_overlap):
-                emit([piece])
+            emit_split(unit)
             continue
 
-        if buffer_tokens + utokens > chunk_size and buffer:
+        if buffer and cost(buffer + [unit]) > budget.size:
             flush()
 
         buffer.append(unit)
-        buffer_tokens += utokens
 
     flush()
     return chunks
 
 
-def _split_oversized(unit: CodeUnit, chunk_size: int, chunk_overlap: int) -> list[CodeUnit]:
-    """Line-split a single oversized unit, preserving its signature as a prefix."""
-    lines = unit.text.split("\n")
-    signature = lines[0] if lines else ""
+def _brace_member_segments(text: str) -> list[str]:
+    """Cut points of a brace block: wherever nesting returns to depth <= 1.
+
+    Inside ``class X { ... }`` that is after each member (field, method, nested
+    block); inside a function, after each top-level statement or block.
+    """
+    groups: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for line in text.split("\n"):
+        cur.append(line)
+        code = _strip_code(line)
+        depth = max(0, depth + code.count("{") - code.count("}"))
+        if depth <= 1:
+            groups.append("\n".join(cur))
+            cur = []
+    if cur:
+        groups.append("\n".join(cur))
+    return groups
+
+
+def _split_oversized(
+    unit: CodeUnit,
+    budget: Budget,
+    prefix: str,
+    language: str,
+) -> list[CodeUnit]:
+    """Split a unit that does not fit, at structural boundaries, in real tokens.
+
+    ``prefix`` is the context header the pieces will carry. Every piece after
+    the first repeats the unit's signature (capped like a header) and a
+    continuation marker. Cut points, coarsest first: the unit's ``segments``
+    (statement groups / member blocks), then lines, then token cuts for a
+    single line longer than the budget. Overlap is real tokens of trailing
+    segments.
+    """
+    text = unit.text
+    if unit.segments is not None:
+        segments = unit.segments
+    elif get_language_extractor(language) is _extract_brace_units:
+        segments = _brace_member_segments(text)
+    else:
+        segments = text.split("\n")
+
+    first_line = next((ln for ln in text.split("\n") if ln.strip()), "")
+    signature = budget.fit_header((unit.signature or first_line).strip())
+    cont_prefix = f"{signature}\n{_CONT_MARK}\n"
+    room_first = budget.room(prefix)
+    room_cont = max(1, room_first - budget.body(cont_prefix))
+
+    parts: list[str] = []
+    part_counts: list[int] = []
+    for seg, n in zip(segments, budget.body_many(segments)):
+        if n <= room_cont:
+            parts.append(seg)
+            part_counts.append(n)
+            continue
+        seg_lines = seg.split("\n")
+        for line, ln in zip(seg_lines, budget.body_many(seg_lines)):
+            if ln <= room_cont:
+                parts.append(line)
+                part_counts.append(ln)
+            else:
+                for cut, cn in _cut_counted(line, room_cont, budget.counter):
+                    parts.append(cut)
+                    part_counts.append(cn)
+
+    bodies = pack(parts, part_counts, room_cont, budget,
+                  sep="\n", overlap=budget.overlap, first_room=room_first)
+
     pieces: list[CodeUnit] = []
-    current: list[str] = []
-    current_tokens = 0
-    first = True
-
-    for line in lines:
-        ltok = estimate_tokens(line)
-        if current_tokens + ltok > chunk_size and current:
-            body = "\n".join(current)
-            text = body if first else f"{signature}\n# ... (continued)\n{body}"
-            pieces.append(CodeUnit(
-                text=text, kind=unit.kind, name=unit.name,
-                class_name=unit.class_name, chunk_type=unit.chunk_type,
-                symbols=unit.symbols if first else [],
-            ))
-            first = False
-            # overlap: keep tail lines
-            overlap: list[str] = []
-            otok = 0
-            for l in reversed(current):
-                lt = estimate_tokens(l)
-                if otok + lt > chunk_overlap:
-                    break
-                overlap.insert(0, l)
-                otok += lt
-            current = overlap
-            current_tokens = otok
-        current.append(line)
-        current_tokens += ltok
-
-    if current:
-        body = "\n".join(current)
-        text = body if first else f"{signature}\n# ... (continued)\n{body}"
+    for i, body in enumerate(bodies):
+        body = body.strip("\n")
+        if not body.strip():
+            continue
+        first = not pieces
         pieces.append(CodeUnit(
-            text=text, kind=unit.kind, name=unit.name,
+            text=body if first else f"{cont_prefix}{body}",
+            kind=unit.kind, name=unit.name,
             class_name=unit.class_name, chunk_type=unit.chunk_type,
             symbols=unit.symbols if first else [],
+            signature=unit.signature,
         ))
     return pieces
 
