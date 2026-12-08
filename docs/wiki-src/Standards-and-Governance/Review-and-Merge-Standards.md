@@ -3,8 +3,8 @@
 | | |
 |---|---|
 | **Owner** | TBD (proposed: eng lead) |
-| **Last validated against version** | 2.4.2 |
-| **Last reviewed** | 2026-04-18 |
+| **Last validated against version** | 3.5.3 |
+| **Last reviewed** | 2026-12-07 |
 
 How PRs move from draft to merged to published.
 
@@ -18,7 +18,7 @@ flowchart LR
     C -- yes --> R{Review<br/>required?}
     R -- yes --> H{Human approval?}
     H -- no --> F
-    H -- yes --> M[Merge to main]
+    H -- yes --> M[Merge to master]
     R -- no --> M
     M --> W{Touches<br/>docs/wiki-src?}
     W -- yes --> P[publish-wiki.yml<br/>syncs to GitHub Wiki]
@@ -47,9 +47,11 @@ Don't write a thousand-word description for a five-line change. Do write enough 
 
 ## CI gate
 
-- `.github/workflows/test.yml` runs `pytest` on Windows + macOS runners on every push. **Must be green before merge.**
-- `.github/workflows/release.yml` runs on tag push — not a PR gate, but tag preparation requires a green PR first.
-- `.github/workflows/publish-wiki.yml` (Phase 10) runs on `main` push when `docs/wiki-src/**` changes. Currently dry-run-only — does not block merge.
+- `.github/workflows/test.yml` runs on pushes and pull requests to `main` / `master`, on `windows-latest`, `macos-15` and `ubuntu-22.04` (Python 3.12): `scripts/check_qdrant_compat.py`, `pytest` with coverage, `scripts/check_no_silent_skips.py` (a release-blocking test reported as skipped fails the job), and `rag version`. **Must be green before merge.**
+- `.github/workflows/release-validation.yml` runs on tag push, on demand, and on pull requests that touch the platform / upgrade code, `scripts/**`, or the installer — packaged-upgrade and platform legs.
+- `.github/workflows/release.yml` runs on tag push (`v*`) — not a PR gate, but tag preparation requires a green PR first.
+- `.github/workflows/publish-wiki.yml` runs on `master` / `main` push when `docs/wiki-src/**` (or the workflow / `scripts/publish_wiki.ps1`) changes and publishes to the GitHub Wiki. It runs after merge, so it does not block merge.
+- Code owners: `.github/CODEOWNERS` assigns every path (`*`) to the repository admin (`a-lakosha`) and states that this owner's approval is required to merge into the protected default branch (`master`).
 
 ## Reviewer assignment
 
@@ -75,10 +77,9 @@ Assignments will be filled with named individuals in Phase 10 per [Q-8](Developm
 
 ## Merge rules
 
-- **Squash merge** is the default. Keeps `main` history linear and readable.
-- Merge commits are acceptable for multi-PR features if requested by the author and approved by the reviewer.
-- **Do not force-push to `main`.** Ever.
-- Tag operations: only from `main`, after a merged release PR. See [Release Checklist](Development-SOPs-Release-Release-Checklist).
+- **Merge commits** are what `master` actually uses: its first-parent history is `Merge pull request #N from ...` commits (e.g. #46, #47, #49 for 3.5.3). Squash merge is acceptable for a single-commit change (e.g. `chore: add MIT LICENSE (#11)`).
+- **Do not force-push to `master`.** Ever.
+- Tag operations: only from `master`, after a merged release PR. See [Release Checklist](Development-SOPs-Release-Release-Checklist).
 
 ## Commit messages
 
@@ -86,13 +87,13 @@ No strict convention enforced. Recommendations:
 
 - Subject line < 72 chars, imperative mood ("Add", "Fix", "Remove" — not "Added", "Fixes").
 - Body explains *why*, not *what*. The diff shows what.
-- Release commits use the form `Release vX.Y.Z` (per `RELEASING.md`).
+- Release commits use the form `Release vX.Y.Z` (per `RELEASING.md`). Recent releases also use a conventional prefix (`release: 3.5.3`, `release(3.5.3): ...`); `master` history has both.
 - Reference issues with `#NNN` in the body, not the subject.
 
 ## Post-merge responsibilities
 
 - If the PR updated a documented behavior without updating the SOP/Runbook/Architecture page: open a follow-up doc PR **immediately**. A green merge is not complete until docs catch up.
-- If the PR touched `docs/wiki-src/`: verify the Phase 10 `publish-wiki.yml` run (once activated) succeeded and the wiki reflects the change.
+- If the PR touched `docs/wiki-src/`: verify the `publish-wiki.yml` run on `master` succeeded and the wiki reflects the change.
 
 ## Related
 

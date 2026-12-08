@@ -3,8 +3,8 @@
 | | |
 |---|---|
 | **Owner** | TBD |
-| **Last validated against version** | N/A |
-| **Last reviewed** | 2026-04-18 |
+| **Last validated against version** | 3.5.3 |
+| **Last reviewed** | 2026-12-07 |
 | **Status** | BLOCKED — definition required |
 
 > **BLOCKED:** The term "Barometer mode" is part of the target wiki IA but is not referenced anywhere in Reg's code, decisions, roadmap, or existing documentation.

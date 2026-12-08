@@ -3,17 +3,17 @@
 | | |
 |---|---|
 | **Owner** | TBD (proposed: docs lead) |
-| **Last validated against version** | 2.6.0 |
-| **Last reviewed** | 2026-04-19 |
+| **Last validated against version** | 3.5.3 |
+| **Last reviewed** | 2026-12-07 |
 | **Format** | Loosely follows [Keep a Changelog](https://keepachangelog.com). Semantic versioning. |
 
-> This page is the human-facing summary. The authoritative record is git tags plus `RELEASING.md` commit messages. Earlier versions (<v2.4.1) can be enumerated via `git tag --sort=-version:refname` once the repo's `safe.directory` issue is resolved — the entries below are what is known from code and existing documentation; older versions are placeholders until git history can be mined.
+> This page is the human-facing summary. The authoritative record is git tags plus the repo's [`CHANGELOG.md`](https://github.com/taqat-techno/rag/blob/master/CHANGELOG.md). Tags back to `v2.0.0` can be listed with `git tag --sort=-version:refname`; pre-changelog history (v2.0.0 → v2.3.1) is in `docs/RELEASE_LIFECYCLE.md`. The entries below are what was back-filled into the wiki; older versions are placeholders.
 >
-> **Wiki-vs-repo gap:** v2.5.0 shipped a substantial release (supervisor process, Windows Task Scheduler watchdog, desktop-toast notifications, system-tray icon, 22-tool MCP surface with per-tool access control, auto-backups, crash history) but the full diff has not yet been back-filled into this wiki. The v2.5.1 entry below documents only the changes made on top of v2.5.0. For the full v2.5.0 delta see [`CHANGELOG.md`](https://github.com/taqat-techno/rag/blob/main/CHANGELOG.md) in the repo.
+> **Wiki-vs-repo gap:** releases **2.7.0 and 3.0.0 → 3.5.3** (per-project mode, the v3 storage engines and collection layouts, config schema v3, engine supervision, client profiles, shared dependencies, search telemetry, Host/Origin checks, and more) are **not** back-filled here — see [`CHANGELOG.md`](https://github.com/taqat-techno/rag/blob/master/CHANGELOG.md). v2.5.0 likewise shipped a substantial release (supervisor process, Windows Task Scheduler watchdog, desktop-toast notifications, system-tray icon, 22-tool MCP surface with per-tool access control, auto-backups, crash history) whose full diff is not back-filled; the v2.5.1 entry below documents only the changes made on top of v2.5.0.
 
 ## [Unreleased]
 
-Changes on `main` not yet tagged.
+Changes on `master` not yet tagged. See the repo's `CHANGELOG.md`.
 
 ---
 
@@ -56,6 +56,10 @@ v2.5.3's changelog claimed "upgrading and letting the installer re-register" hea
 ### Tests
 - Full suite: 567 passed, 1 skipped. No new tests — the change is Inno Setup `[Run]` and `[Code]` only, exercised by manual install validation post-CI.
 
+---
+
+## [2.5.4] — 2026-05-08
+
 Hotfix on top of v2.5.3. The new `tray.log` introduced this morning surfaced a latent build-pipeline bug that had been silently breaking the system-tray icon on every release since v2.5.0.
 
 ### Fixed
@@ -63,6 +67,10 @@ Hotfix on top of v2.5.3. The new `tray.log` introduced this morning surfaced a l
 
 ### Why this wasn't caught earlier
 The Phase A `tray.log` rotating file handler shipped in v2.5.3 wrote the import-error trail straight to `…\RAGTools\data\logs\tray.log` on first attempt — the entire diagnostic chain that would normally have flagged this in v2.5.0 didn't exist before this morning. The portability audit catches code patterns, not "shipped extra missing from bundle"; that gap is now documented as a follow-up (CI smoke test on the built artifact, e.g. `rag tray --help` on the post-build executable).
+
+---
+
+## [2.5.3] — 2026-05-08
 
 Bundle release: a high-priority Windows UX bugfix (silent watchdog + reliable tray autostart) plus the Phase A API/contract pass that pins `/health`, `/api/watcher/status`, and `scale.level` as stable contracts for downstream consumers (`rag-plugin`, admin panel, external monitors). One CLI behavior change with a loud note below.
 
@@ -118,7 +126,9 @@ Patch release on top of v2.5.0. Three things shipped:
 
 ---
 
-## [2.4.2] — current
+## [2.4.2] — 2026-04-17
+
+The repo's `CHANGELOG.md` records 2.4.2 as a patch release: macOS cross-platform support, an MPS-memory crash fix, and a full README rewrite. The bullets below describe what the wiki documented as present **as of** 2.4.2 (the version it was first validated against), not the 2.4.2 delta.
 
 ### Added
 - Comprehensive admin-panel HTTP routes including `/api/projects/configured`, `/api/config` (with hot-reload vs restart-required field split), `/api/watcher/start|stop|status`, `/api/map/points|recompute`, `/api/mcp-config`, `/api/activity`, `/api/crash-history`, `/api/shutdown`.
@@ -135,25 +145,25 @@ Patch release on top of v2.5.0. Three things shipped:
 
 ---
 
-## [2.4.1] — schema gate baseline
+## [2.4.1] — 2026-04-17 — reset gate baseline
 
-### Changed
-- Qdrant collection schema and/or SQLite state DB schema changed in a way that makes the **new reset paths refuse to run on pre-v2.4.1 data** (see [Pre-v2.4.1 Reset Blocked](Runbooks-Pre-v2-4-1-Reset-Blocked)).
+### Fixed
+- **Critical hotfix — config path in packaged mode.** After a restart, the packaged service resolved its config relative to `C:\Windows\System32` (the CWD the VBScript launcher inherited), so config writes failed and projects could disappear. `get_config_write_path()` now always uses `%LOCALAPPDATA%\RAGTools\config.toml` in packaged mode.
 
 ### Migration
-- Upgrade from pre-v2.4.1 requires a clean-slate approach until the exact schema delta is documented (tracked as [Q-7](Development-SOPs-Documentation-Open-Questions)). See [Pre-v2.4.1 to Current migration guide](Change-History-Migration-Guides-Pre-v2-4-1-to-Current).
+- See [Pre-v2.4.1 to Current migration guide](Change-History-Migration-Guides-Pre-v2-4-1-to-Current). Whether any on-disk schema also changed is not recorded in the repo's `CHANGELOG.md` (tracked as [Q-7](Development-SOPs-Documentation-Open-Questions)).
 
 ### Notes
-- This version is the **reset gate** — v2.4.1+ is required to use `rag reset [--data | --nuclear]`.
+- This version is the **reset gate**: the rag-plugin's `/rag:reset` command refuses to run on a ragtools version below 2.4.1, because the config-write-path bug above could make a reset lose more data than intended (see [Pre-v2.4.1 Reset Blocked](Runbooks-Pre-v2-4-1-Reset-Blocked)). The gate lives in the plugin; ragtools itself has no `rag reset` CLI command.
 
 ---
 
 ## [< 2.4.1] — earlier history
 
-Earlier versions are not yet enumerated here. To populate:
+Earlier versions are not yet enumerated here. 2.4.0 is in the repo's `CHANGELOG.md`; v2.0.0 → v2.3.1 are in `docs/RELEASE_LIFECYCLE.md`. To populate:
 
-1. Resolve the `safe.directory` issue and run `git tag --sort=-version:refname`.
-2. For each tag, summarize the delta from `RELEASING.md` commit messages and the changelog entry that was current at tag time.
+1. Run `git tag --sort=-version:refname`.
+2. For each tag, summarize the delta from the changelog entry that was current at tag time.
 3. Add one section per version above this line.
 
 ## Conventions for new entries

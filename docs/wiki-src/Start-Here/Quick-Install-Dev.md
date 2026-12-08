@@ -3,8 +3,8 @@
 | | |
 |---|---|
 | **Owner** | TBD (proposed: eng lead) |
-| **Last validated against version** | 2.4.2 |
-| **Last reviewed** | 2026-04-18 |
+| **Last validated against version** | 3.5.3 |
+| **Last reviewed** | 2026-12-07 |
 | **Status** | Draft |
 
 Source install for development or headless macOS/Linux use. For production Windows, use [Quick Install (Packaged)](Start-Here-Quick-Install-Packaged) instead.
@@ -48,7 +48,8 @@ Source install for development or headless macOS/Linux use. For production Windo
 ## What changed on disk
 
 - `.venv/` — your Python environment (already git-ignored).
-- `./data/` — created on first indexing. Holds Qdrant files and `index_state.db`.
+- `./ragtools.toml` — if none exists, the first CLI command that loads settings (e.g. `rag doctor`) or the service writes the canonical v3 config: `version = 3`, `collection_strategy = "per_project"`, and `storage_backend = "managed"` only if a `qdrant` binary is found, otherwise `"embedded"`.
+- `./data/` — the data dir. Holds Qdrant storage, `index_state.db` and the other state DBs, and `logs/service.log`.
 - Entry points `rag`, `rag-mcp` — available on PATH while the venv is active.
 
 ## Next
@@ -62,4 +63,4 @@ Source install for development or headless macOS/Linux use. For production Windo
 |---|---|
 | `rag` not found after install | Activate the venv first. |
 | Service port 21421 already in use (dev default) | See [Port 21420 In Use](Runbooks-Port-21420-In-Use) — same resolution, adjust for dev port. |
-| First `rag search` hangs 5-10 s | Expected — encoder cold-start in direct mode. See [CLI Dual-Mode](Architecture-CLI-Dual-Mode). |
+| First `rag search` hangs 5-10 s | Expected when the service is not running — encoder cold-start in direct mode. See [CLI Dual-Mode](Architecture-CLI-Dual-Mode). |

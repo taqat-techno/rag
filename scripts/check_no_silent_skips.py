@@ -249,11 +249,20 @@ _FULL_SUITE = Suite(
         ),
         ApprovedSkip(
             nodeid="tests/test_scope_from_cwd.py::test_case_and_separator_differences_do_not_matter",
-            reasons=("case-insensitive paths are a Windows property",),
+            reasons=("this volume is case-sensitive",),
             justification=(
-                "the test asserts that C:\\WS\\ALPHA and c:/ws/alpha are one "
-                "folder; on Linux and macOS (case-sensitive by default) they "
-                "are two, and resolving them as one would be the bug"),
+                "the test asserts that two casings of one folder resolve to one "
+                "project. It runs wherever the volume folds case (Windows, "
+                "default macOS) and skips on a case-sensitive volume (Linux), "
+                "where the two casings really are two folders"),
+        ),
+        ApprovedSkip(
+            nodeid="tests/test_scope_from_cwd.py::test_case_is_judged_by_the_filesystem_not_normcase",
+            reasons=("this volume is case-sensitive",),
+            justification=(
+                "simulates macOS (case-preserving normcase on a case-folding "
+                "volume); meaningless on a case-sensitive volume, where two "
+                "casings are two folders"),
         ),
         ApprovedSkip(
             nodeid="tests/test_log_rotation.py::test_blocked_rollover_keeps_logging_without_a_traceback",

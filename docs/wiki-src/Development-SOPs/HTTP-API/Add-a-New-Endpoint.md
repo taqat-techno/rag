@@ -3,8 +3,8 @@
 | | |
 |---|---|
 | **Owner** | TBD (proposed: eng lead) |
-| **Last validated against version** | 2.4.2 |
-| **Last reviewed** | 2026-04-18 |
+| **Last validated against version** | 3.5.3 |
+| **Last reviewed** | 2026-12-07 |
 | **Status** | Draft |
 
 ## Purpose
@@ -28,7 +28,7 @@ Covers `src/ragtools/service/routes.py` additions, Pydantic request/response mod
 
 ## Steps
 
-1. **Add the Pydantic models** (if the endpoint takes JSON or returns structured data) at the top of `routes.py`, alongside the existing `IndexRequest`, `ProjectCreateRequest` etc.:
+1. **Add the Pydantic models** (if the endpoint takes JSON or returns structured data) in `routes.py`, next to the route that uses them, as the existing `IndexRequest`, `ProjectCreateRequest`, `ProjectUpdateRequest` do:
 
    ```python
    class MyRequest(BaseModel):
@@ -50,6 +50,10 @@ Covers `src/ragtools/service/routes.py` additions, Pydantic request/response mod
    - Use `Query(...)` for GET params with validation.
    - Use `owner = get_owner()` — this is the service-global `QdrantOwner` from `service/app.py`. Do not open a new Qdrant client.
    - Raise `HTTPException(status_code=..., detail="...")` for caller errors.
+   - For a domain condition (migration in progress, storage unavailable, unknown project, capability denied, ...), raise the domain exception and register it **by type** in `src/ragtools/service/errors.py` (`install_domain_handlers`). Do not let it reach the blanket `Exception` handler in `create_app`, which turns it into an anonymous `500 {"detail": "Internal Server Error"}`.
+   - Collection names come from `owner.router` (`CollectionRouter`), never from `settings.collection_name`.
+   - A destructive operation must pass `ragtools.service.destructive` (as `POST /api/projects` does with `destructive.authorize(...)`) before anything mutates.
+   - A long-running operation should enqueue a job (as `POST /api/index` does) and return a `job_id` the caller polls via `GET /api/jobs/{job_id}`, rather than holding the request open.
 
 3. **Implement the backing method on `QdrantOwner`.** Route handlers are thin; real work lives in `owner.do_mycmd(...)`. This keeps the lock semantics correct (owner acquires RLock around Qdrant access) and makes the logic unit-testable without FastAPI.
 
@@ -67,9 +71,9 @@ Covers `src/ragtools/service/routes.py` additions, Pydantic request/response mod
 - **Path style:** `/api/<resource>` (plural for collections, singular for single-object ops). Existing: `/api/search`, `/api/index`, `/api/rebuild`, `/api/status`, `/api/projects`.
 - **Health probe:** never under `/api/`. `/health` is the fixed contract used by the CLI and MCP dual-mode probes.
 - **HTTP method:** GET for pure reads (search, status, projects); POST for mutations or expensive ops (index, rebuild).
-- **Validation:** reject malformed input at the route layer with `HTTPException`. See `_validate_project_id` (line 111) as a reference validator.
+- **Validation:** reject malformed input at the route layer with `HTTPException`. See `_validate_project_id` (line 1123) as a reference validator.
 - **Idempotency:** mutating endpoints should be idempotent when safe. `/api/rebuild` is not idempotent by design (always drops); `/api/index` is (no-ops on unchanged files).
-- **Authentication:** none. Service binds `127.0.0.1` only. Do not add endpoints that would be catastrophic if exposed — and do not expose the service publicly.
+- **Authentication:** none. Service binds `127.0.0.1` only. Every route is behind the Host/Origin check (`service/hostcheck.py`, installed in `create_app`): a request whose `Host` is not a loopback name (or listed in `allowed_hosts` / `RAG_ALLOWED_HOSTS`) is refused, and a mutating request (POST/PUT/PATCH/DELETE) carrying another site's `Origin` is refused. That blocks DNS rebinding and cross-site POSTs, but it is not authentication: any local process can still call the API. Do not add endpoints that would be catastrophic if exposed — and do not expose the service publicly.
 
 ## Validation / expected result
 
@@ -83,7 +87,8 @@ Covers `src/ragtools/service/routes.py` additions, Pydantic request/response mod
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | 503 on every call | Service not reaching "ready" — encoder or Qdrant failed to load | Check `{data_dir}/logs/service.log`. [Service Fails to Start](Runbooks-Service-Fails-to-Start). |
-| 500 with stack trace in log | Unhandled exception in route handler | Wrap the call in try/except, raise `HTTPException`, log the detail. |
+| 500 `{"detail": "Internal Server Error"}`, stack trace in log | Unhandled exception in route handler | If it is a caller error, raise `HTTPException`. If it is a known domain condition, register its type in `service/errors.py`. |
+| 403 `{"error": ..., "code": ...}` from a browser or a non-loopback hostname | Host/Origin check refused the request | Address the service as `127.0.0.1` / `localhost`; add a name to `allowed_hosts` only deliberately. Tests use `TestClient`'s `testserver`, which `tests/conftest.py` allows via `RAG_ALLOWED_HOSTS`. |
 | Lock contention | Route opened a Qdrant client directly instead of using `QdrantOwner` | Route through `get_owner()` exclusively. See [Single-Process Invariant](Core-Concepts-Single-Process-Invariant). |
 | CLI forwards succeed but client sees empty response | Pydantic model mismatch between route return and CLI's expected shape | Align both to a shared schema. |
 
@@ -93,12 +98,16 @@ Covers `src/ragtools/service/routes.py` additions, Pydantic request/response mod
 
 ## Related code paths
 - `src/ragtools/service/routes.py` — HTTP API router + request models.
-- `src/ragtools/service/app.py` — `get_owner`, `get_settings`, `get_shutdown_event` DI helpers.
+- `src/ragtools/service/app.py` — `get_owner`, `get_settings`, `get_shutdown_event` DI helpers; `create_app` (exception handlers, host checks, routers).
 - `src/ragtools/service/owner.py` — `QdrantOwner` (business logic goes here).
+- `src/ragtools/service/errors.py` — domain exception → HTTP status mapping, registered by type.
+- `src/ragtools/service/hostcheck.py` — Host/Origin validation.
+- `src/ragtools/service/destructive.py` — preconditions and authorization for destructive operations.
 - `src/ragtools/cli.py` — CLI client-side wiring.
 
 ## Related commands
-- `pytest tests/test_service.py tests/test_pages.py`.
+- `pytest tests/test_service.py tests/test_pages.py tests/test_host_origin.py`.
 
 ## Change log
+- 2026-12-07 — Revalidated against 3.5.3: Host/Origin check, domain-error registration, destructive gate, job pattern, router-resolved collections; validator line number updated.
 - 2026-04-18 — Initial draft.

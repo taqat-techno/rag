@@ -4,8 +4,11 @@ Architecture
 ------------
 A **single** MCP server with per-tool access control. Three tool tiers:
 
-  Core tools — always registered (3):
+  Core tools — always registered (6):
       - search_knowledge_base   — retrieve content from the local KB
+      - search_project_context  — codebase-first layered retrieval
+      - find_definition         — likely definition sites for a symbol
+      - secret_audit            — secret findings in indexed content (needs the service)
       - list_projects           — enumerate indexed project IDs
       - index_status            — basic "is the KB ready?" check
 
@@ -14,13 +17,19 @@ A **single** MCP server with per-tool access control. Three tool tiers:
         get_config, get_ignore_rules, get_paths, system_health,
         list_indexed_paths
 
-  Optional project-inspection tools — default OFF (5):
+  Optional project-inspection tools — default ON (5):
       - project_status, project_summary, list_project_files,
         get_project_ignore_rules, preview_ignore_effect
 
-  Optional project-scoped writes — default ON, guarded (5):
-      - run_index, reindex_project, add_project, add_project_ignore_rule,
-        remove_project_ignore_rule
+  Optional project-scoped writes — default ON, guarded (6):
+      - run_index, reindex_project, add_project, set_project_mode,
+        add_project_ignore_rule, remove_project_ignore_rule
+
+  Optional shared-dependency tools — default ON (4):
+      - list_dependencies, add_dependency, set_project_dependencies,
+        remove_dependency
+
+  Defaults live in ``config.Settings.mcp_tools``.
 
 Disabled tools are NEVER registered — invisible to the agent, zero token
 cost, zero distraction.
@@ -290,7 +299,7 @@ def _enter_direct_mode() -> None:
         if not qdrant_path.exists():
             _init_error = (
                 "Knowledge base not initialized. "
-                "Run `rag index <path>` to index your Markdown files first."
+                "Run `rag index` to index your projects first."
             )
         else:
             client = _settings.get_qdrant_client()
@@ -307,7 +316,7 @@ def _enter_direct_mode() -> None:
                     missing = ", ".join(expected[:3]) + ("…" if len(expected) > 3 else "")
                     _init_error = (
                         f"No indexed collection found (expected {missing}). "
-                        "Run `rag index <path>` to create the index."
+                        "Run `rag index` to create the index."
                     )
             finally:
                 del client
@@ -2137,7 +2146,7 @@ def _direct_index_status() -> str:
         if count == 0:
             return (
                 "[RAG STATUS] Collection exists but is empty. "
-                "Run `rag index <path>` to populate it."
+                "Run `rag index` to populate it."
             )
 
         # Augment direct-mode output to match proxy-mode key set so agents

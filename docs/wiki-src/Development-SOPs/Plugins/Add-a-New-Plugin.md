@@ -3,8 +3,8 @@
 | | |
 |---|---|
 | **Owner** | TBD (proposed: DX lead) |
-| **Last validated against version** | 2.5.2 |
-| **Last reviewed** | 2026-04-19 |
+| **Last validated against version** | 3.5.3 |
+| **Last reviewed** | 2026-12-07 |
 | **Status** | Active |
 
 ## Purpose
@@ -36,7 +36,7 @@ Claude Code plugins are self-contained directories that Claude Code loads at sta
 | **Skills** | `skills/<name>/SKILL.md` | Router-style skill definitions for on-demand loading. |
 | **Commands** | `commands/<name>.md` | Slash-command entry points users invoke. |
 | **Agents** | `agents/<name>.md` | Scoped subagents with their own tool allowlists. |
-| **Hooks** | `hooks/<type>.py` (or `.sh`) | `PreToolUse` / `PostToolUse` / `UserPromptSubmit` hooks. Harness-enforced. |
+| **Hooks** | `hooks/hooks.json` + scripts in `hooks/` | `PreToolUse` / `PostToolUse` / `UserPromptSubmit` hooks, declared in `hooks/hooks.json`. Harness-enforced. |
 | **Rules** | `rules/<name>.md` | Context rules the plugin can install into `~/.claude/CLAUDE.md`. |
 | **Scripts** | `scripts/` | Helpers invoked by commands/hooks. |
 | **Docs** | `ARCHITECTURE.md`, `CHANGELOG.md`, `README.md` | Plugin-level documentation. |
@@ -45,26 +45,27 @@ See the marketplace's [CLAUDE_CODE_PLUGIN_DEVELOPMENT_GUIDE.md](https://github.c
 
 ## Reference plugin: `rag-plugin`
 
-The taqat-techno marketplace currently ships **7 plugins**. The one directly relevant to ragtools is `rag-plugin` — use it as the canonical example when authoring a new ragtools-adjacent plugin.
+As of 2026-12-07 the taqat-techno marketplace lists **20 plugins** in `.claude-plugin/marketplace.json`. The one directly relevant to ragtools is `rag-plugin` (plugin name `rag`). Use it as the canonical example when authoring a new ragtools-adjacent plugin.
 
 | Attribute | Value |
 |---|---|
 | Plugin path | [`rag-plugin/`](https://github.com/taqat-techno/plugins/tree/main/rag-plugin) |
-| Manifest version | `v0.7.0` |
-| Role | Operational console for ragtools — install, configure, diagnose, repair, upgrade. Never re-implements search. |
-| Commands | `/rag-doctor`, `/rag-setup`, `/rag-projects`, `/rag-reset`, `/rag-config`, `/rag:md-rag-enhance` (v0.7.0+), `/rag-sync-docs` (maintainer) |
-| Skills | `ragtools-ops` (operator), `markdown-authoring` (v0.7.0+ — auto-activates on `.md` creation, enforces [Markdown for RAG](Standards-and-Governance-Markdown-for-RAG)), `ragtools-release` (maintainer) |
-| Agents | `rag-log-scanner` (Haiku-tier JSON-returning log pattern matcher) |
-| Hooks | `lock_conflict_check.py` (PreToolUse Bash guardrail — warns before commands that fight the Qdrant single-process lock); `UserPromptSubmit` retrieval-reminder hook |
-| Rules installed | `claude-md-retrieval-rule.md` → inserted into `~/.claude/CLAUDE.md` during `/rag-setup` |
-| MCP | Flat-shape `.mcp.json` at plugin root spawns `rag serve`, auto-registers the full ragtools 22-tool surface |
+| Manifest version | `0.22.2` on the marketplace `main` branch (2026-12-07) |
+| Role | Operational console for ragtools — install, configure, diagnose, repair, upgrade — and a retrieval guide (project scope, docs/code mode, citation checks). Never re-implements search. |
+| Commands | `/rag:doctor`, `/rag:setup`, `/rag:projects`, `/rag:reset`, `/rag:config`, `/rag:report`, `/rag:project-focus`, `/rag:md-rag-enhance`, `/rag:sync-docs` (maintainer) |
+| Skills | `ragtools-ops` (operator), `ragtools-retrieval` (how to search the KB correctly), `markdown-authoring` (applies [Markdown for RAG](Standards-and-Governance-Markdown-for-RAG) when writing Markdown for an indexed project), `ragtools-release` (maintainer) |
+| Agents | `rag-log-scanner` (JSON-returning log pattern matcher for the F-001..F-012 catalog) |
+| Hooks | Declared in `hooks/hooks.json`, both run through `hooks/hook_launcher.py`: a `PreToolUse` `Bash`/`PowerShell` lock-conflict guard (`lock_conflict_check.py` — asks before a command that would fight the Qdrant lock while the service is up; never denies) and a `UserPromptSubmit` context injector (`context_inject.py` — resolves the project scope, runs a scoped relevance probe, injects one compact block). |
+| Rules installed | `claude-md-retrieval-rule.md` → installed into `~/.claude/CLAUDE.md` (or `<cwd>/CLAUDE.md` with `--project`) by `/rag:config claude-md install`; `/rag:setup` checks for it |
+| MCP | `.mcp.json` at plugin root (`{"ragtools": {"type": "stdio", "command": "rag", "args": ["serve"]}}`) spawns `rag serve`. ragtools registers 6 core tools always and up to 24 optional tools, depending on the admin panel's MCP Tool Access settings (`mcp_tools`). A client profile (`RAG_CLIENT_PROFILE`) can additionally refuse calls by capability (`CAPABILITY_DENIED`). |
 
 **What it teaches** (re-use these conventions):
 - **Never wrap `search_knowledge_base`.** The ragtools MCP server exposes search directly; a plugin that wraps search adds latency and loses fidelity.
 - **Never open the Qdrant file lock directly.** The service is the sole owner. Plugins interact with ragtools via the HTTP API, the MCP surface, or `rag <subcommand>` shell-outs.
-- **Never CWD-relative config writes.** All project writes go through `POST /api/projects`; config edits go through the server so `get_config_write_path()` is the only write target. (See Decision 2 and failure F-001 in the `rag-plugin` rules.)
+- **Never CWD-relative config writes.** All project writes go through `POST /api/projects`; config edits go through the server so `get_config_write_path()` is the only write target. (See Decision 2, and failure F-001 in `rag-plugin/skills/ragtools-ops/references/known-failures.md`.)
 - **State-aware commands.** Every command probes install state (not-installed / packaged-Win / packaged-mac / dev / DOWN / UP-but-old / UP-and-current) and branches intelligently. The shared contract is in `rag-plugin/rules/state-detection.md`.
-- **Auto-improve content quality at source (v0.7.0+).** The `markdown-authoring` skill auto-activates whenever Claude is asked to create a `.md` file and enforces the 8 hard rules from [Markdown for RAG](Standards-and-Governance-Markdown-for-RAG). The `/rag:md-rag-enhance` command fixes safe issues in existing Markdown (bold-as-heading → real `##`, blank-line hygiene) and reports judgment-call issues (vague headings, oversized sections, code without prose intro, etc.) without touching code-fence interiors, commands, URLs, or numbers.
+- **Scope every search.** Searches never run across every project implicitly. An unscoped `GET /api/search` gets HTTP 422 `SCOPE_UNRESOLVED`. The MCP search tools first try to resolve one project from the session folder (`CLAUDE_PROJECT_DIR`, else the working directory; owner profile only), and return `SCOPE_UNRESOLVED` with candidate projects when that fails. Pass `project=` (or `projects=[...]`).
+- **Auto-improve content quality at source (v0.7.0+).** The `markdown-authoring` skill activates when Claude writes Markdown for a ragtools-indexed project and applies the rules from [Markdown for RAG](Standards-and-Governance-Markdown-for-RAG). The `/rag:md-rag-enhance` command fixes safe issues in existing Markdown (bold-as-heading → real `##`, blank-line hygiene) and reports judgment-call issues (vague headings, oversized sections, code without prose intro, etc.) without touching code-fence interiors, commands, URLs, or numbers.
 
 ## Preconditions
 
@@ -121,10 +122,10 @@ Create `<plugin-name>-plugin/.claude-plugin/plugin.json`:
 Pick only what you need. Follow the schemas documented in the plugin development guide. Common patterns:
 
 - **A single slash command** → `commands/<name>.md` + optional `scripts/<helper>.py`.
-- **An MCP server auto-wire** → `.mcp.json` at plugin root with the `{ "mcpServers": { ... } }` flat shape.
+- **An MCP server auto-wire** → `.mcp.json` at plugin root. `rag-plugin` uses the flat shape keyed by server name, with no `mcpServers` wrapper: `{ "<server-name>": { "type": "stdio", "command": "...", "args": [...] } }`.
 - **A skill-driven workflow** → `skills/<router-name>/SKILL.md` plus reference content; the skill body stays short and loads references on demand.
 - **A context rule** → `rules/<name>.md` — opt-in installer via one of your commands.
-- **A guardrail hook** → `hooks/<trigger>.py` — harness-enforced; must be fast and side-effect-free on the happy path.
+- **A guardrail hook** → an entry in `hooks/hooks.json` pointing at a script under `hooks/` — harness-enforced; must be fast and side-effect-free on the happy path.
 
 ### 5. Register in the marketplace manifest
 
@@ -215,6 +216,7 @@ The plugin is considered successfully added when:
 
 | Date | Version | Change |
 |---|---|---|
+| 2026-12-07 | 3.5.3 | Revalidated: marketplace has 20 plugins; `rag-plugin` reference updated to 0.22.2 (namespaced `/rag:*` commands, `ragtools-retrieval` skill, `hooks.json`-declared hooks, server-keyed `.mcp.json`); MCP surface is 6 core + up to 24 optional tools; added the search-scope convention. |
 | 2026-04-19 | 2.5.2 | Bumped `rag-plugin` reference to v0.7.0. Added `markdown-authoring` skill and `/rag:md-rag-enhance` command to the capability table, and a new "auto-improve content at source" convention for plugin authors. |
 | 2026-04-19 | 2.5.1 | Rewritten from a stub. Plugin system is now active — documents the Claude Code plugin + marketplace model, with `rag-plugin` v0.6.0 as the reference implementation. Resolves Q-5. |
 | 2026-04-18 | 2.4.2 | Initial stub; plugin system "not implemented" (blocked on Q-5). |

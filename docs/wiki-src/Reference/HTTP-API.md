@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Owner** | TBD (proposed: eng lead) |
-| **Last validated against version** | 3.5.3 (v1 contract and Host/Origin sections only; the rest was last validated against 2.4.2) |
+| **Last validated against version** | 3.5.3 |
 | **Last reviewed** | 2026-12-07 |
 | **Source of truth** | `src/ragtools/service/routes.py` |
 
@@ -24,6 +24,7 @@ The Reg service exposes a FastAPI app at `127.0.0.1:<service_port>` (21420 insta
 - [Activity](#activity)
 - [Crash history](#crash-history)
 - [Shutdown](#shutdown)
+- [Other routes](#other-routes)
 
 ## v1 contract
 
@@ -76,22 +77,41 @@ Readiness probe.
 
 **Stable contract.** Both the success and error paths are JSON. Consumers (`rag-plugin`, the admin panel, external monitors, `rag service status`) may rely on the keys documented below — they will only ever be added to, never removed or renamed.
 
-**Response 200** (service is up and the QdrantOwner is wired)
+**Response 200** (service is up and the QdrantOwner is wired) — abridged:
 ```json
 {
   "status": "ready",
   "collection": "markdown_kb",
-  "version": "2.5.3",
-  "watcher_running": true
+  "version": "3.5.3",
+  "watcher_running": true,
+  "storage_reachable": true,
+  "storage_error": "",
+  "storage_backend": "managed",
+  "collection_strategy": "per_project",
+  "degraded": false,
+  "issues": []
 }
 ```
 
 | Field | Type | Notes |
 |---|---|---|
-| `status` | string | Always `"ready"` on a 200. Reserved for future expansion (e.g. `"degraded"`). |
-| `collection` | string | Qdrant collection name in use. |
+| `status` | string | `"ready"`, or `"migrating"` while a layout migration is filling the new collections (searches would otherwise look like an empty index). |
+| `migration` | object \| null | Progress of an unfinished layout migration (`state`, `total`, `done`, `failed`, `pending`, `blocked`, `blocked_reason`, `blocked_reason_recorded`, `stalled`, `failures`, `retry`). `null` otherwise. |
+| `collection` | string | Display name of what the router actually routes to (`markdown_kb` under `shared`). |
 | `version` | string | Server-side `__version__`. Lets clients detect mismatched versions without an extra round trip. |
-| `watcher_running` | boolean | Whether the watcher daemon thread is currently alive inside the service process. Watcher details live at `GET /api/watcher/status`; this field is the cheap one-bit summary. |
+| `watcher_running` | boolean | Whether the watcher daemon thread is currently alive inside the service process. Details live at `GET /api/watcher/status`. |
+| `storage_reachable` | boolean | Whether the vector store answers (cached probe). |
+| `storage_error` | string | Why it does not, or empty. |
+| `engine` | object \| null | Managed-engine lifecycle state. `null` = no managed engine in this configuration. |
+| `storage_degraded_reason` | string | Why the running engine differs from the configured one (e.g. managed fell back to embedded), or empty. |
+| `degraded` | boolean | `true` when `issues` is non-empty. |
+| `issues` | string[] | Any of: `watcher_not_running`, `storage_unreachable`, `engine_crashed`, `engine_restarting`, `engine_restart_exhausted`, `engine_log_unavailable`, `rebuild_interrupted`, `recovery_unresolved`, `registry_integrity_unresolved`, `config_migration_failed`, `reindex_in_progress`, `reindex_incomplete`, `reindex_blocked`. |
+| `storage_backend` | string | Engine in force (`embedded` / `managed` / `external`). |
+| `collection_strategy` | string | Layout in force (`shared` / `per_project`). |
+| `registry_integrity` | string \| null | Project→collection mapping verdict (`per_project`). |
+| `recovery` | object \| null | An interrupted rebuild being re-driven. |
+| `config_version` | int | Schema version of the loaded config. |
+| `config_state` | string | What the schema migration did on this boot. |
 
 **Response 503** (service not ready — encoder still loading, or not yet wired)
 ```json
@@ -102,19 +122,34 @@ This is FastAPI's default `HTTPException` body shape. Callers should look for th
 **Response 5xx** (uncaught error)
 FastAPI's default `{"detail": "Internal Server Error"}` JSON body. Same parsing strategy as 503.
 
+### `GET /identity`
+Service identity: stable `service_id`, per-process `instance_id` (changes on every restart), bound host/port, install mode. `instance_id` is the token `POST /api/shutdown` requires.
+
 ## Search
 
 ### `GET /api/search`
-Search the knowledge base.
+Search the knowledge base. Every call (refusals included) is recorded in search telemetry.
 
 | Query param | Type | Default | Notes |
 |---|---|---|---|
 | `query` | string | required | Natural-language query |
-| `project` | string | null | Filter to a project id |
-| `top_k` | int | 10 | Max results |
+| `project` | string | null | One project id |
+| `projects` | string[] | null | Several project ids (repeated and/or comma-separated). Wins over `project`. |
+| `top_k` | int | 10 | Max results, 1–500 |
 | `compact` | bool | false | Token-efficient output (used by MCP) |
+| `snippet_chars` | int | null | Compact mode: characters of text per result (50–20000; default 600) |
+| `structured` | bool | false | Return `{context, results, meta}` instead of the default shape |
 
-Returns the result object produced by `QdrantOwner.search_formatted`.
+A scope is mandatory: with neither `project` nor `projects` the answer is `422` with `detail.error_code = "SCOPE_UNRESOLVED"`. Without `structured`, returns the object produced by `QdrantOwner.search_formatted` (`query`, `count`, `results`, `formatted`).
+
+### `GET /api/dev-search`
+Codebase-first layered retrieval (Project Context Mode). Params `query`, `project`, `projects`, `top_k`. Same scope rule.
+
+### `GET /api/definitions`
+Likely definition sites for a symbol. Params `symbol`, `project`, `top_k` (1–100, default 25). Returns `{symbol, project, count, definitions}`.
+
+### `GET /api/scope`
+Which configured project a folder belongs to. Param `cwd`. Returns `{cwd, project, reason, candidates}`; `project` is set only when exactly one project contains the folder. Read-only.
 
 ## Indexing
 
@@ -126,48 +161,54 @@ Trigger indexing. Incremental by default.
 {"project": null, "full": false}
 ```
 
-**Response**
+**Default: asynchronous.** Returns `202` with a job object and a `Location: /api/jobs/<id>` header. An `Idempotency-Key` header de-duplicates submissions. Poll `GET /api/jobs/{job_id}`; cancel with `POST /api/jobs/{job_id}/cancel`.
+
+**`?wait=true`** keeps the synchronous contract:
 ```json
 {"stats": { /* pipeline stats */ }}
 ```
 
 ### `POST /api/rebuild`
-Drop the collection and re-index everything from scratch. No body.
+Drop every collection and re-index everything from scratch. No body. A caller with a restricted client profile needs the `rebuild_index` capability and, when its profile requires it, `?confirm=rebuild`.
+
+Refused with **409** (never 500) when the store is unreachable, a migration owns the index, an indexing run is active, or another destructive operation holds the lock; **403** for a missing capability; **428** for a missing confirmation.
 
 **Response**
 ```json
-{"stats": { /* pipeline stats */ }}
+{"stats": { /* pipeline stats */ }, "status": "completed", "failed_projects": []}
 ```
 
 ## Status
 
 ### `GET /api/status`
-Collection and index statistics. Includes the scale-warning record described below.
+Collection and index statistics. Live and historical counts are named separately: `live_points` (what the store holds now; `null` when it cannot be counted), `historical_chunks` / `historical_files` (from the state DB), plus `index_availability`, `collections`, `collection_strategy`, `storage`, `freshness` and the scale-warning record described below. When storage is unreachable, the last snapshot is returned with `storage_reachable: false` and the live counts set to `null`.
 
 **`scale` field — stable enum contract**
 
-Every response includes a `scale` object computed by `service.owner.compute_scale_warning`. The `level` is one of exactly three values; this set is **stable** — patch releases will not add a fourth level without a major-version bump.
+Every response includes a `scale` object computed by `service.owner.compute_scale_warning`. The `level` is one of exactly three values; this set is **stable** — patch releases will not add a fourth level without a major-version bump. (Before the first status has been computed, the placeholder snapshot carries `"unknown"`.)
 
 | `level` | Range (`points_count`) | Meaning | Recommended consumer treatment |
 |---|---|---|---|
 | `ok` | `< 15_000` | Below local-mode soft warning. | Info / no action. |
 | `approaching` | `15_000 – 19_999` | Past soft warning, below Qdrant's recommended hard limit. | Surface a moderate warning; suggest pruning ignore patterns or archiving completed projects. |
-| `over` | `>= 20_000` | Past Qdrant's local-mode recommendation (search latency and memory may degrade). | Surface at least medium severity; suggest pruning the index or migrating Qdrant to server mode. |
+| `over` | `>= 20_000` | Past Qdrant's local-mode recommendation (search latency and memory may degrade). | Surface at least medium severity; suggest ignore rules or `rag storage backend managed`. |
+
+The limits describe the **embedded** engine. On a managed or external server (HNSW) the level is always `ok`, `soft_limit`/`hard_limit` are `null` and `engine` is `"server"`.
 
 ```json
 {
-  "points_count": 23000,
+  "points_count": 17000,
   "scale": {
     "level": "approaching",
-    "points_count": 23000,
+    "points_count": 17000,
     "soft_limit": 15000,
     "hard_limit": 20000,
-    "message": "Collection has 23,000 points, approaching the local-mode limit of 20,000…"
+    "message": "Collection has 17,000 points, approaching the local-mode limit of 20,000…"
   }
 }
 ```
 
-The same shape is exposed on `/api/system-health.checks[*].scale_level` for the doctor view.
+The same level is exposed on `/api/system-health.checks[*].scale_level` for the doctor view.
 
 ### `GET /api/projects`
 List **indexed** projects derived from the collection (file + chunk counts by project id).
@@ -175,7 +216,12 @@ List **indexed** projects derived from the collection (file + chunk counts by pr
 ### `GET /api/projects/configured`
 List **configured** projects from the TOML config, with indexed stats joined in. Distinct from `/api/projects` — configured can include disabled or empty projects.
 
+### `GET /api/system-health`
+JSON form of `rag doctor`.
+
 ## Project management
+
+Writes go through the destructive-operation gate (`service/destructive.py`): a restricted client profile needs the matching capability, and index-mutating writes are refused while storage is unreachable or a migration owns the index.
 
 ### `POST /api/projects`
 Create a project.
@@ -187,7 +233,9 @@ Create a project.
   "name": "My notes",
   "path": "/abs/path",
   "enabled": true,
-  "ignore_patterns": ["drafts/"]
+  "ignore_patterns": ["drafts/"],
+  "mode": "docs",
+  "dependency_paths": []
 }
 ```
 
@@ -197,7 +245,7 @@ Validation:
 - `path` must resolve to an existing directory — else 422.
 - Exact-duplicate `path` among existing projects — else 422.
 
-Side effects: persists to TOML, calls `QdrantOwner.update_projects`, restarts watcher, schedules background auto-index (3 s delayed).
+Side effects: persists to TOML, calls `QdrantOwner.update_projects`, restarts watcher, schedules background auto-index (3 s delayed), and schedules a framework sync when `dependency_paths` is given.
 
 **Response 200**
 ```json
@@ -206,10 +254,10 @@ Side effects: persists to TOML, calls `QdrantOwner.update_projects`, restarts wa
 
 ### `PUT /api/projects/{project_id}`
 Update a project. Body (`ProjectUpdateRequest`) — all fields optional:
-`name`, `path`, `enabled`, `ignore_patterns`.
+`name`, `path`, `enabled`, `ignore_patterns`, `mode`, `dependency_paths` (legacy input, adopted into the catalog). A mode change schedules a re-index. Response adds `dependencies_changed`.
 
 ### `DELETE /api/projects/{project_id}`
-Remove the project and delete indexed data (Qdrant points + state DB rows).
+Remove the project and delete indexed data (Qdrant points + state DB rows). Gated like a rebuild (`delete_project` capability, `?confirm=<project_id>` when the caller's profile requires it, refused while storage is down).
 
 **Response 200**
 ```json
@@ -217,21 +265,24 @@ Remove the project and delete indexed data (Qdrant points + state DB rows).
 ```
 
 ### `POST /api/projects/{project_id}/toggle`
-Toggle `enabled`. Flips current value.
+Toggle `enabled`. Flips current value. Returns `{"status": "toggled", "project_id": "...", "enabled": true}`.
+
+### `POST /api/projects/{project_id}/mode`
+Body `{"mode": "docs" | "code" | "general"}`. Re-indexes if the mode changed.
 
 ## Configuration
 
 ### `GET /api/config`
-Return the effective subset of `Settings` that the admin panel surfaces. Not all fields — only: `embedding_model`, `chunk_size`, `chunk_overlap`, `top_k`, `score_threshold`, `collection_name`, `ignore_patterns`, `use_ragignore_files`, `service_port`, `service_host`, `log_level`, `qdrant_path`, `state_db`, `startup_enabled`, `startup_delay`, `startup_open_browser`.
+Return the effective subset of `Settings` that the admin panel surfaces. Not all fields — only: `embedding_model`, `chunk_size`, `chunk_overlap`, `top_k`, `score_threshold`, `collection_name` (the routed display name), `ignore_patterns`, `use_ragignore_files`, `service_port`, `service_host`, `log_level`, `qdrant_path`, `state_db`, `startup_enabled`, `startup_delay`, `startup_open_browser`, `desktop_notifications`, `notification_cooldown_seconds`, `mcp_tools`, `storage_backend`, `storage_url`, `collection_strategy`. `storage_api_key` is deliberately never returned.
 
 ### `PUT /api/config`
 Partial update.
 
 **Body** (`ConfigUpdateRequest`) — all optional:
-`chunk_size` (100-2000), `chunk_overlap` (0 to min(500, chunk_size-1)), `top_k` (1-100), `score_threshold` (0.0-1.0), `service_port` (1024-65535), `log_level` (`DEBUG`/`INFO`/`WARNING`/`ERROR`).
+`chunk_size` (100-2000), `chunk_overlap` (0 to min(500, chunk_size-1)), `top_k` (1-100), `score_threshold` (0.0-1.0), `service_port` (1024-65535), `log_level` (`DEBUG`/`INFO`/`WARNING`/`ERROR`), `desktop_notifications` (bool), `mcp_tools` (object of tool → bool, saved under `[mcp].tools`).
 
 **Hot-reload fields** — applied without restart:
-`chunk_size`, `chunk_overlap`, `top_k`, `score_threshold`.
+`chunk_size`, `chunk_overlap`, `top_k`, `score_threshold`, `desktop_notifications`, `mcp_tools` (picked up by the next MCP client connection).
 
 **Restart-required fields** — persisted to TOML but require `rag service restart` to take effect:
 `service_port`, `log_level`.
@@ -325,28 +376,28 @@ These fields are **additive** — older clients that only looked at `running` / 
 ## Semantic map
 
 ### `GET /api/map/points`
-2D coordinates for each indexed file (UMAP/projection result).
+2D coordinates for a balanced sample of indexed files.
 
 | Query param | Type | Default | Notes |
 |---|---|---|---|
-| `project` | string | null | Filter by project id |
+| `project` | string | null | Compute that project's collections (not a filter over the global sample). An unknown project is a 404. |
 
 **Response**
 ```json
-{"points": [/* ... */], "count": 42}
+{"points": [/* ... */], "count": 42, "coverage": {}, "excluded": [], "space": "...", "cache": {}}
 ```
 
 ### `POST /api/map/recompute`
-Force recomputation of map coordinates.
+Force recomputation of map coordinates. Returns `{status: "recomputed", count, coverage, excluded, space}`.
 
 ## MCP connection
 
 ### `GET /api/mcp-config`
 Return the right `mcpServers` entry for the current install:
 
-- **Installed / frozen exe** — uses `sys.executable` + `serve`.
+- **Installed / frozen exe** — uses `sys.executable` + `serve`, under the name `ragtools`.
 - **Dev with `rag-mcp` on PATH** — uses `rag-mcp` entry point under the name `ragtools-dev` (so dev + installed can coexist in the same `.mcp.json`).
-- **Fallback** — `python -m ragtools.integration.mcp_server`.
+- **Fallback** — `python -m ragtools.integration.mcp_server`, also under `ragtools-dev`.
 
 **Response**
 ```json
@@ -368,13 +419,16 @@ Recent activity events for the admin-panel log.
 {"events": [/* ... */], "count": 50}
 ```
 
+### `GET /api/usage`
+Search-telemetry summary over the last `days` (1–3650, default 7): totals per client, tool, project and outcome, latency percentiles, and `recording_query_text`. Never returns query text.
+
 ## Crash history
 
 ### `GET /api/crash-history`
-Unreviewed crash markers. Events older than 30 days are filtered out. The admin panel calls this on every page load and shows a dismissable banner if non-empty.
+Unreviewed crash markers. Events older than 30 days are filtered out. The admin panel calls this on every page load and shows a dismissable banner if non-empty. Returns `{"count": N, "items": [...]}`.
 
 ### `POST /api/crash-history/{dismiss_key}/dismiss`
-Mark a crash marker as reviewed. The underlying file is renamed with a `.reviewed` suffix (preserved for post-mortem).
+Mark a crash marker as reviewed. The underlying file is renamed with a `.reviewed` suffix (preserved for post-mortem). Unknown key → 404.
 
 **Response 200**
 ```json
@@ -383,28 +437,56 @@ Mark a crash marker as reviewed. The underlying file is renamed with a `.reviewe
 
 ## Shutdown
 
-### `POST /api/shutdown`
-Graceful shutdown. Stops the watcher, sets the shutdown event, then sends `SIGINT` to the current process after a 500 ms delay so the HTTP response returns first.
+### `POST /api/shutdown?confirm=<instance_id>`
+Graceful shutdown. **Always** requires `confirm` equal to the current process's `instance_id` from `GET /identity` (a restricted client profile also needs the `shutdown_service` capability); otherwise `428`. Stops the watcher, sets the shutdown event, then — after a 500 ms delay so the HTTP response returns first — raises `SIGINT` inside the process so uvicorn's lifespan teardown runs (on Windows via `signal.raise_signal`, not `os.kill`).
 
 **Response**
 ```json
 {"status": "shutting_down"}
 ```
 
+## Other routes
+
+Listed for completeness; see `routes.py` for parameters.
+
+| Route | Purpose |
+|---|---|
+| `GET /api/jobs`, `GET /api/jobs/{job_id}`, `POST /api/jobs/{job_id}/cancel` | Background job roster, status, cancellation. |
+| `GET /api/events`, `GET /events` | Durable event feed (cursor `after`) and its Server-Sent Events stream. |
+| `GET /api/secret-audit` | Secret material in indexed content (file:line + rule, never values). |
+| `POST /api/migration/resume` | Resume a parked layout migration. |
+| `GET /api/recovery`, `POST /api/recovery/retry` | State of an interrupted rebuild; retry it. |
+| `GET /api/storage/orphans`, `POST /api/storage/reap` | Orphaned generation collections; drop them. |
+| `GET /api/projects/{id}/status`, `/summary`, `/files` | Per-project inspection (the first is part of the v1 contract). |
+| `GET/POST/DELETE /api/projects/{id}/ignore`, `POST /api/projects/{id}/ignore/preview` | Per-project ignore rules. |
+| `POST /api/projects/{id}/reindex` | Drop and re-index one project. |
+| `GET /api/files/chunks` | Every chunk stored for one indexed file. |
+| `GET/POST /api/dependencies`, `PUT/DELETE /api/dependencies/{id}` | Shared-dependency catalog. |
+| `GET/PUT /api/projects/{id}/dependencies`, `POST …/dependencies/preview`, `GET …/dependency-options` | A project's dependency links. |
+| `GET /api/frameworks`, `POST /api/frameworks/sync` | Framework corpora; reconcile them. |
+| `POST /api/notifications/test` | Fire a test desktop toast. |
+| `GET /api/logs/tail` | Tail of a whitelisted log file. |
+
 ## Error conventions
 
-- Validation failures → 422 with `detail` as a single string, semicolon-joined if multiple.
-- Not found → 404 with `detail`.
+- Route-level validation failures → 422 with `detail` as a single string, semicolon-joined if multiple. (FastAPI's own parameter validation returns its standard list-shaped `detail`.)
+- Missing search scope → 422 with `detail.error_code = "SCOPE_UNRESOLVED"`.
+- Not found → 404 with `detail`; an unknown project raised by the collection router → 404 `UNKNOWN_PROJECT`.
+- Refused operations (`service/errors.py`): **403** capability denied / unknown profile, **428** confirmation required, **409** "not right now" (migration in progress, conflicting operation).
+- Storage or model unavailable → 503 (storage adds `Retry-After: 15`).
 - Not ready (health) → 503 with `detail: "Service not ready"`.
-- Route handlers should not raise bare exceptions — catch and return `HTTPException`.
+- Domain conditions are registered by type in `service/errors.py`; they must not fall through to a 500.
 
 ## Code paths
 
 - `src/ragtools/service/routes.py` — all routes.
+- `src/ragtools/service/hostcheck.py` — Host / Origin checks.
+- `src/ragtools/service/errors.py` — domain exception → HTTP status mapping.
+- `src/ragtools/service/destructive.py` — capability / confirmation / precondition gate for writes.
 - `src/ragtools/service/app.py` — `get_owner`, `get_settings`, `get_shutdown_event` DI.
 - `src/ragtools/service/owner.py` — business logic (routes stay thin).
-- `src/ragtools/service/pages.py` — admin-panel HTML view routes (not listed here — this page covers only `/api/*` + `/health`).
+- `src/ragtools/service/pages.py` — admin-panel HTML view routes (not listed here — this page covers only `/api/*`, `/health`, `/identity` and `/events`).
 
 ## Deprecations
 
-None as of v2.4.2.
+- `ProjectCreateRequest` / `ProjectUpdateRequest` `dependency_paths` — legacy input; prefer the `/api/dependencies` catalog and `PUT /api/projects/{id}/dependencies`.

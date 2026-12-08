@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Owner** | TBD |
-| **Last validated against version** | 2.4.2 |
+| **Last validated against version** | 3.5.3 |
 | **Related failure codes** | TBD — see [Known Failure Codes](Reference-Known-Failure-Codes) |
 | **Status** | Draft / Active / Deprecated |
 

@@ -300,7 +300,7 @@ def status():
         # Direct mode
         state_path = Path(settings.state_db)
         if not state_path.exists():
-            console.print("[yellow]No index state found.[/yellow] Run `rag index <path>` first.")
+            console.print("[yellow]No index state found.[/yellow] Run `rag index` first.")
             return
 
         try:
@@ -366,13 +366,13 @@ def doctor(
     if data_path.exists():
         checks.append(("Data directory", "OK", str(data_path)))
     else:
-        checks.append(("Data directory", "NOT CREATED", "Run `rag index <path>` first"))
+        checks.append(("Data directory", "NOT CREATED", "Run `rag index` first"))
 
     state_path = Path(settings.state_db)
     if state_path.exists():
         checks.append(("State DB", "OK", str(state_path)))
     else:
-        checks.append(("State DB", "NOT CREATED", "Run `rag index <path>` first"))
+        checks.append(("State DB", "NOT CREATED", "Run `rag index` first"))
 
     if data_path.exists():
         try:
@@ -728,7 +728,7 @@ def projects():
     else:
         state_path = Path(settings.state_db)
         if not state_path.exists():
-            console.print("[yellow]No index state found.[/yellow] Run `rag index <path>` first.")
+            console.print("[yellow]No index state found.[/yellow] Run `rag index` first.")
             return
 
         try:
@@ -1002,9 +1002,10 @@ def selfcheck(
 def serve():
     """Start the MCP server for Claude CLI integration.
 
-    Exposes 3 core tools always (search_knowledge_base, list_projects,
-    index_status) plus any optional diagnostic tools the user has granted
-    access to in the admin panel's MCP Tool Access card.
+    Exposes 6 core tools always (search_knowledge_base, search_project_context,
+    find_definition, secret_audit, list_projects, index_status) plus the
+    optional tools enabled in ``mcp_tools`` (the admin panel's MCP Tool Access
+    card).
     """
     from ragtools.integration.mcp_server import main as mcp_main
     err_console = Console(stderr=True)

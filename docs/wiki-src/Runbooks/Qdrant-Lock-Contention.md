@@ -3,17 +3,21 @@
 | | |
 |---|---|
 | **Owner** | TBD |
-| **Last validated against version** | 2.4.2 |
-| **Last reviewed** | 2026-04-18 |
+| **Last validated against version** | 3.5.3 |
+| **Last reviewed** | 2026-12-07 |
 | **Related failure codes** | TBD — see [Known Failure Codes](Reference-Known-Failure-Codes) |
 | **Status** | Draft |
+
+Scope: this runbook applies to the **`embedded`** storage backend only (`QdrantClient(path=...)`, an exclusive file lock on `{data_dir}/qdrant/.lock`). The `managed` and `external` backends run a Qdrant server that accepts concurrent clients, so there is no directory lock to contend for; check `rag storage show` or `/health` → `storage_backend` first.
 
 ## Symptom
 
 One or more of:
-- Service start fails with error text mentioning "storage already open", "lock", or "resource busy" against the Qdrant storage directory.
-- `rag index` / `rag rebuild` run directly (no service) fail with the same class of error.
-- The MCP server in direct mode reports `[RAG ERROR] Failed to ...` pointing at Qdrant.
+- An error containing `Storage folder ... is already accessed by another instance of Qdrant client` (raised by qdrant-client's local mode).
+- Service start fails with that error.
+- `rag search` / `rag rebuild` run while the service is not answering fail with the same error (their direct paths open the store; `rag status` and `rag projects` read only the state DB).
+- `rag doctor` shows **Collection NOT FOUND — no routed collection could be read: Storage folder ... already accessed** while the embedded service is running. Expected: `rag doctor` opens the store directly even when the service is up, so with the service holding the lock this row cannot succeed.
+- The MCP server in direct mode reports `Failed to initialize RAG server: ...` pointing at Qdrant.
 - Searches return inconsistent results — possible silent corruption from a past violation.
 
 ## Quick check
@@ -28,37 +32,41 @@ If the service is **running**, then by definition Qdrant is locked by the servic
 | Command | What it tells you |
 |---|---|
 | `rag service status` | Is the service the legitimate lock holder |
-| `tasklist /FI "IMAGENAME eq rag.exe"` (Windows) or `ps aux \| grep rag` (Unix) | Any other Reg processes alive |
-| `type {data_dir}\service.pid` | PID claimed by the service |
-| `dir {data_dir}\qdrant\` | Qdrant storage files — look for stale `*.lock` |
+| `tasklist /FI "IMAGENAME eq rag.exe"` (Windows) or `ps aux \| grep rag` (Unix) | Any other Reg processes alive — including `rag-mcp` / `rag serve` sessions |
+| `type {data_dir}\service.pid` / `supervisor.pid` | PIDs claimed by the service and its supervisor |
+| `dir {data_dir}\qdrant\` | Qdrant storage files. The `.lock` file is always present and is not evidence of anything — the lock is an OS file lock held by a live process |
 
 ## Root causes
 
 Ordered by frequency:
 
-1. **Service is running and something else tried direct mode.** Most common. Not a bug — a workflow error. E.g. user ran `rag index` or `rag rebuild` while the service holds the lock and the direct fallback tried to open Qdrant.
-2. **Two services running.** Two launches against the same data dir — second one fails on the lock.
-3. **Stale lock from a crashed process.** Process exited uncleanly leaving lock artifacts; new launch sees them and refuses.
-4. **External Qdrant viewer / script.** A standalone tool opened `data/qdrant/` for inspection.
-5. **Silent corruption evidence.** Rare. Past violation produced inconsistent segments; manifests as missing or duplicated points. Detect with `rag doctor` (scale warning or collection-not-found).
+1. **Service is running and something else opened the store directly.** Not a bug — a workflow error. A CLI command took its direct path (service probe timed out after 1 s, or the command always opens the store, like `rag doctor`'s Collection row) while the service holds the lock. `rag index` and `rag watch` never open the store directly; they require the service.
+2. **An MCP session in direct mode holds the lock.** A Claude session whose `rag-mcp` / `rag serve` found no service on its first tool call opened the embedded store in-process and keeps it for the whole session — the service then cannot start.
+3. **Two services running.** Two launches against the same data dir — second one fails on the lock.
+4. **A "stale" lock that is really a live process.** The lock is released by the OS when its holder exits, so it cannot outlive a crashed process. If the error persists, some process (an orphaned `rag.exe`, a Python shell, a direct-mode MCP session) is still alive and holding it.
+5. **External Qdrant viewer / script.** A standalone tool opened `data/qdrant/` for inspection.
+6. **Silent corruption evidence.** Rare. Past violation produced inconsistent segments; manifests as missing or duplicated points. Detect with `rag doctor` (scale warning or collection-not-found).
 
 ## Fix procedure
 
 ### If cause = service running, direct mode tried
-1. Do not fight it. Use the dual-mode CLI: `rag search`, `rag rebuild`, `rag projects` all route through the service when it is up.
-2. For commands that require the service (`rag index`), the service must run — this is by design. See [Add a New Command § Pattern A](Development-SOPs-Commands-Add-a-New-Command#pattern-a--service-required-no-direct-fallback).
+1. Do not fight it. Use the dual-mode CLI: `rag search`, `rag status`, `rag rebuild`, `rag projects` all route through the service when it answers `/health`.
+2. For commands that require the service (`rag index`, `rag watch`), the service must run — this is by design. See [Add a New Command § Pattern A](Development-SOPs-Commands-Add-a-New-Command#pattern-a--service-required-no-direct-fallback).
+3. Ignore `rag doctor`'s Collection row while the embedded service is running; use `rag status` (service path) for counts.
+
+### If cause = direct-mode MCP session
+Close the Claude session(s), start the service with `rag service start`, then reopen them — with the service up, the MCP server enters proxy mode and never opens the store.
 
 ### If cause = two services
 1. `rag service status` on each host.
 2. Stop the unwanted one: `rag service stop`.
 3. Only one service per data directory — ever. See [Single-Process Invariant](Core-Concepts-Single-Process-Invariant).
 
-### If cause = stale lock
-1. Confirm **no live Reg process** exists: `tasklist /FI "IMAGENAME eq rag.exe"` (Windows) or `ps aux | grep rag`.
-2. If the PID file lists a PID that is not running, delete the PID file.
-3. Stop all Reg shells.
-4. Remove stale Qdrant lock artifacts if any: inspect `data/qdrant/` for `*.lock` files and delete only after confirming no live process.
-5. Retry `rag service start`.
+### If cause = "stale" lock
+1. Find the live holder: `tasklist /FI "IMAGENAME eq rag.exe"` (Windows) or `ps aux | grep rag`; also check Python processes and open Claude sessions.
+2. Stop it (`rag service stop` for the service; close the session or shell otherwise).
+3. Do not delete `data/qdrant/.lock` — deleting the file does not release an OS lock, and qdrant-client recreates it on the next open. PID files with a dead PID are cleaned automatically by `rag service start` / `status`.
+4. Retry `rag service start`.
 
 ### If cause = external Qdrant viewer
 Close it. Do not open Reg's Qdrant storage from unrelated tools while Reg might use it.
@@ -71,7 +79,7 @@ Close it. Do not open Reg's Qdrant storage from unrelated tools while Reg might 
 ## Verification
 
 - `rag service status` shows a single running service on the expected port.
-- `rag doctor` shows Collection OK with a plausible points count.
+- With the service running: `rag status` shows plausible counts. With the service stopped: `rag doctor` shows Collection OK with a plausible points count.
 - Direct-mode commands that **should** work (search with service down) open and release cleanly.
 
 ## Escalation

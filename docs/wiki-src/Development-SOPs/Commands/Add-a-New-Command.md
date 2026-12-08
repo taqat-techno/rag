@@ -3,8 +3,8 @@
 | | |
 |---|---|
 | **Owner** | TBD (proposed: eng lead) |
-| **Last validated against version** | 2.4.2 |
-| **Last reviewed** | 2026-04-18 |
+| **Last validated against version** | 3.5.3 |
+| **Last reviewed** | 2026-12-07 |
 | **Status** | Draft |
 
 ## Purpose
@@ -23,7 +23,7 @@ Covers Typer subcommand authoring, the dual-mode pattern, and test/doc coverage 
 
 ## Inputs
 - Command name, args, options, help text.
-- Parent (top-level `app`, or a sub-typer like `service_app`, `project_app`, `ignore_app`).
+- Parent (top-level `app`, or a sub-typer: `service_app`, `project_app`, `ignore_app`, `storage_app`, `backup_app`, `tray_app`, `wiki_app`, `client_app`).
 
 ## Pattern reference
 
@@ -31,7 +31,7 @@ Covers Typer subcommand authoring, the dual-mode pattern, and test/doc coverage 
 
 ### Pattern A — Service required (no direct fallback)
 
-Example: `rag index` (requires the indexer running inside the service).
+Example: `rag index` (requires the indexer running inside the service). Note that `POST /api/index` **enqueues a job** and returns a `job_id`; `rag index` then polls `GET /api/jobs/{job_id}` until the job is `succeeded` / `failed` / `cancelled`. Long-running operations should follow that shape rather than holding one HTTP request open.
 
 ```python
 @app.command()
@@ -48,6 +48,8 @@ def mycmd(option: str = typer.Option(..., "--option")):
             )
             r.raise_for_status()
             # render response
+        except typer.Exit:
+            raise
         except Exception as e:
             console.print(f"[red]mycmd via service failed:[/red] {e}")
             raise typer.Exit(1)
@@ -76,9 +78,11 @@ def mycmd(query: str = typer.Argument(...)):
         ...
 ```
 
+The direct path opens storage from the CLI process, which is only sound for `storage_backend = "embedded"`. Under `managed` or `external`, `rag rebuild`'s direct path refuses and tells the user to start the service. Follow that for any command that writes. Resolve collections through `collection_router.build_router(settings)` (as `rag search` does), never `settings.collection_name`. A destructive direct path must also pass `ragtools.service.destructive.assert_allowed(...)` before it deletes anything; `rag rebuild` does this.
+
 ### Pattern C — Local-only (no Qdrant touch)
 
-Example: `rag doctor`, `rag version`, `rag ignore test`.
+Example: `rag version`, `rag ignore test`. (`rag doctor` is not local-only: it probes the service and opens a Qdrant client to check the collections.)
 
 ```python
 @app.command()
@@ -94,10 +98,10 @@ def mycmd():
 
 2. **Add the command** to `src/ragtools/cli.py`:
    - Top-level commands: `@app.command()`.
-   - Namespaced commands: `@service_app.command()`, `@project_app.command()`, `@ignore_app.command()`. If you need a new namespace, add a new sub-typer: `my_app = typer.Typer(...); app.add_typer(my_app, name="my")`.
+   - Namespaced commands: `@service_app.command("name")`, `@project_app.command("name")`, `@storage_app.command("name")`, etc. (see Inputs for the full list). If you need a new namespace, add a new sub-typer: `my_app = typer.Typer(...); app.add_typer(my_app, name="my")`.
 
 3. **Reuse helpers** — do not re-implement:
-   - `_get_settings()` — load Settings.
+   - `_get_settings()` — load Settings. It first runs `bootstrap.ensure_config_current_once()`, so every CLI command migrates the config to the current schema before reading it.
    - `_probe_service(settings)` — health check.
    - `_service_url(settings)` — build base URL.
    - `_get_ignore_rules(settings)` — build ignore rules.
@@ -108,7 +112,7 @@ def mycmd():
 5. **Add tests.**
    - Smoke test in `tests/test_smoke.py` (invocation does not crash).
    - If the command touches indexing, routing, or state, add a dedicated test module or extend `tests/test_service.py` / `tests/test_integration.py`.
-   - Use the `isolate_config` autouse fixture (prevents CWD `ragtools.toml` leaking into tests).
+   - Config isolation is automatic (`pytest_configure` + the `isolate_config` autouse fixture in `tests/conftest.py` prevent a CWD `ragtools.toml` leaking into tests).
    - Use `memory_client` / `Settings.get_memory_client()` for Qdrant — **never an on-disk path in tests**.
 
 6. **Update the CLI Reference** page (Phase 7 deliverable) with the new subcommand. Interim: add a row to `Architecture/CLI-Dual-Mode.md` if behavior is dual-mode-relevant.
@@ -131,25 +135,28 @@ def mycmd():
 |---|---|---|
 | Command not found after `pip install -e` | Venv not reactivated | Reactivate venv. |
 | Typer help missing the command | Decorator on wrong app | Confirm `@app.command()` vs sub-typer. |
-| HTTP call hangs | Timeout missing or too long | Provide `timeout=` on `httpx` calls; index-style operations use 300 s, queries 5-10 s. |
+| HTTP call hangs | Timeout missing or too long | Provide `timeout=` on `httpx` calls. `rag index` uses 60 s to enqueue and 30 s per job poll; `rag search` 10 s; `rag status` 5 s. Long operations should enqueue a job, not block. |
 | Tests flaky on Qdrant | Using on-disk Qdrant | Switch to `Settings.get_memory_client()`. |
-| Service probe always fails in tests | Real service running on the test host | Monkey-patch `_probe_service` or bind to a different port via `RAG_SERVICE_PORT`. |
+| Service probe unexpectedly succeeds in tests | A real service is running on the port the test resolves (source checkouts default to 21421, installed builds to 21420) | Monkey-patch `_probe_service`, or set `RAG_SERVICE_PORT` to a free port. |
 
 ## Recovery / rollback
 - Revert `cli.py` changes.
 - Roll back tests.
 
 ## Related code paths
-- `src/ragtools/cli.py:app` (line 12) — top-level Typer app.
-- `src/ragtools/cli.py:_probe_service` (line 42).
-- `src/ragtools/cli.py:_service_url` (line 60).
-- `src/ragtools/cli.py:search` (line 99) — dual-mode reference implementation.
-- `src/ragtools/cli.py:index` (line 70) — service-required reference implementation.
-- `src/ragtools/cli.py:doctor` (line 209) — local-only reference implementation.
+- `src/ragtools/cli.py:app` (line 21) — top-level Typer app; sub-typers at lines 26-44.
+- `src/ragtools/cli.py:_get_settings` (line 55).
+- `src/ragtools/cli.py:_probe_service` (line 80).
+- `src/ragtools/cli.py:_service_url` (line 98).
+- `src/ragtools/cli.py:index` (line 109) — service-required reference implementation (enqueue + poll a job).
+- `src/ragtools/cli.py:search` (line 180) — dual-mode reference implementation.
+- `src/ragtools/cli.py:rebuild` (line 607) — dual-mode with backend refusal and destructive guard.
+- `src/ragtools/cli.py:version` (line 770) — local-only reference implementation.
 
 ## Related commands
 - `pytest`, `pytest tests/test_smoke.py`.
 - `rag --help`, `rag mycmd --help`.
 
 ## Change log
+- 2026-12-07 — Revalidated against 3.5.3: current sub-typers, line numbers and timeouts; `/api/index` is a job; `rag doctor` is no longer a local-only example; direct-path caveats for managed/external backends.
 - 2026-04-18 — Initial draft.

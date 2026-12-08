@@ -114,28 +114,93 @@ def _is_within(child: str, parent: str) -> bool:
     return child == parent or child.startswith(parent.rstrip(os.sep) + os.sep)
 
 
+def _ident(path) -> Optional[tuple[int, int]]:
+    """The filesystem's identity for ``path``, or ``None`` if it has none."""
+    try:
+        st = path.stat()
+    except (OSError, ValueError):
+        return None
+    return (st.st_dev, st.st_ino) if st.st_ino else None
+
+
+def _may_ask_filesystem(path: str) -> bool:
+    """Whether ``path`` may be ``stat``-ed to settle a case question.
+
+    ``cwd`` reaches this code from ``GET /api/scope``, unauthenticated, so it is
+    a caller's string. Touching the filesystem for it must not reach the
+    network: on Windows ``stat(r"\\host\share")`` opens an SMB session to
+    ``host`` and offers the service account's NTLM credentials. So:
+
+    * never where ``os.path.normcase`` already folds case (Windows) — the text
+      comparison is exact there and the filesystem adds nothing;
+    * never a relative path, and never one written as a network or device
+      path (``//host/...``, ``\\host\...``).
+
+    What is left is an absolute local-looking path on a platform whose
+    ``normcase`` preserves case (macOS, Linux) — the case this exists for.
+    """
+    import os
+
+    if os.path.normcase("A") != "A":
+        return False
+    text = str(path)
+    if text.startswith(("//", "\\")) or not os.path.isabs(text):
+        return False
+    return True
+
+
+def _contains(parent: str, child: str) -> bool:
+    """Whether folder ``child`` is ``parent`` or inside it.
+
+    Text first, then the FILESYSTEM. Whether two spellings name one folder is a
+    property of the filesystem, not the platform: ``os.path.normcase`` folds case
+    on Windows only, but the default macOS volume is case-insensitive too, so
+    ``/Users/a/Proj/src`` and a project at ``/Users/a/proj`` are one tree there
+    and the text comparison alone said no. Comparing ``(st_dev, st_ino)`` of
+    ``child`` and each of its ancestors with ``parent`` is exact everywhere,
+    and on a case-sensitive volume two casings simply have different identities.
+    (Same rule as ``upgrade.migrate.directory_identity``.)
+    """
+    if _is_within(_norm(child), _norm(parent)):
+        return True
+    if not (_may_ask_filesystem(parent) and _may_ask_filesystem(child)):
+        return False
+    from pathlib import Path
+
+    target = _ident(Path(parent))
+    if target is None:
+        return False
+    try:
+        here = Path(child).resolve()
+    except OSError:
+        return False
+    return any(_ident(p) == target for p in (here, *here.parents))
+
+
 def resolve_from_cwd(cwd: Optional[str], projects) -> CwdScope:
     """The one project ``cwd`` is inside, or why there is none.
 
     Never widens. The deepest ENABLED project whose folder contains ``cwd``
     wins, so a nested project beats its parent. A folder that only contains
     projects is ``ambiguous`` — even when it contains exactly one: standing
-    above a project is not working in it. Paths are compared normalised
-    (case-insensitive on Windows); a sibling that merely shares a prefix
-    (``alpha`` vs ``alpha-2``) is not a parent.
+    above a project is not working in it. Paths are compared as the filesystem
+    sees them (case-insensitive wherever the volume is: Windows, default macOS);
+    a sibling that merely shares a prefix (``alpha`` vs ``alpha-2``) is not a
+    parent.
     """
     if not cwd or not str(cwd).strip():
         return CwdScope(None, "no_match")
-    here = _norm(str(cwd))
+    here = str(cwd)
     containing: list[tuple[int, str]] = []
     below: list[str] = []
     for p in projects:
         if not getattr(p, "enabled", True) or not getattr(p, "path", None):
             continue
-        root = _norm(p.path)
-        if _is_within(here, root):
-            containing.append((len(root), p.id))
-        elif _is_within(root, here):
+        # Depth decides which of several nested projects wins, so it is taken
+        # from the normalised text even when the filesystem made the match.
+        if _contains(p.path, here):
+            containing.append((len(_norm(p.path)), p.id))
+        elif _contains(here, p.path):
             below.append(p.id)
     if containing:
         return CwdScope(max(containing)[1], "inside")

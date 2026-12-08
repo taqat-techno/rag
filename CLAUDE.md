@@ -7,7 +7,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Local-first RAG system over documentation, with **opt-in** source-code and config indexing. Claude CLI searches a local Qdrant knowledge base first, then completes answers using its own reasoning. **By default only Markdown / README / text is indexed** (preserving the pre-2.6 documentation-only behavior so upgrades don't balloon the index). Set `index_source_code=True` (`RAG_INDEX_SOURCE_CODE=1`) to also index source files (`.py .js .ts .tsx .jsx .java .go .cs .php .html .css .scss .sql .sh`) and config/data (`.json .yaml .yml .xml .toml .ini`, `Dockerfile`, `requirements.txt`, `pyproject.toml`, `package.json`). **Secret-bearing files (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `credentials*`, `.aws/`, ...) are never indexed**, regardless of the setting.
 
 **Stack:** Python 3.12 / Qdrant local mode / Sentence Transformers / Claude CLI (MCP)
-**No Docker. No cloud. No containers.**
+**No Docker. No cloud. No containers.** The one server process is the managed
+engine: a pinned native `qdrant.exe` that ragtools itself starts and owns on
+127.0.0.1 (see Storage below). It is not a server the user installs or runs.
 **Evolving into:** long-running local service + web admin panel + Windows startup integration
 
 ## Architecture Decisions (Non-Negotiable)
@@ -24,10 +26,15 @@ Local-first RAG system over documentation, with **opt-in** source-code and confi
   store built to the previous layout. Writers migrate (service, CLI,
   supervisor); read paths do not, which is safe only because migration is
   behaviour-preserving.
-- **Migration never changes an existing install's collection layout.** Switching
-  layout forces a full re-index of every file at first boot; it is offered via
-  `rag storage strategy`, never imposed. A config with no projects adopts
-  `per_project` because there is nothing to re-index.
+- **Migration preserves an explicit storage choice and upgrades an implicit
+  one** (`upgrade/migrate.py`, `migrate_config`). A legacy config that never
+  set `storage_backend` / `collection_strategy` did not choose `embedded` +
+  `shared`; those keys did not exist yet. Such a config is migrated to the
+  recommended `managed` + `per_project` (embedded where the engine binary is
+  absent; the layout still moves), recorded under `[migration].adopted`, and
+  re-indexed once while the previous index stays queryable. A value the file
+  states, including an explicit `embedded` or `shared`, is never changed;
+  switching it is `rag storage backend|strategy`.
 - **A clean install writes the canonical v3 config** (`upgrade.migrate.canonical_document`)
   — version, engine and layout all stated explicitly, so the file says what the
   product is doing rather than relying on code defaults.
@@ -41,7 +48,9 @@ Local-first RAG system over documentation, with **opt-in** source-code and confi
   and refuses while the new layout is still empty.
 
 ### Storage
-- **`storage_backend`** selects the engine: `embedded` (default) | `managed` | `external`.
+- **`storage_backend`** selects the engine: `embedded` | `managed` | `external`.
+  `embedded` is the code default when the key is absent at runtime; a clean
+  install and a migrated legacy config both write `managed` explicitly.
   - `embedded` — `QdrantClient(path=...)`. An in-process **pure-Python** engine:
     brute-force scan (no HNSW), payload indexes are a silent no-op, snapshots
     raise, one exclusive process lock. Qdrant's own guidance caps it at ~20,000
@@ -90,12 +99,15 @@ Local-first RAG system over documentation, with **opt-in** source-code and confi
   `stdout=` inherits, and under the windowed launcher (`ragw.exe`, GUI subsystem,
   no console) CPython creates a pipe, gives the child the write end and closes
   the read end — so every write the engine makes fails with `ERROR_BROKEN_PIPE`
-  for its whole life. Output goes to `data/logs/qdrant.log` (10 MB × 3, rotated
-  at start) or to `DEVNULL` with the reason on `/health`. Never to inheritance.
+  for its whole life. Output goes to `data/logs/qdrant.log` (rotated only at
+  engine start, one file per engine life, 5 backups) or to `DEVNULL` with the
+  reason on `/health`. Never to inheritance.
 - **One canonical managed instance per machine.** A deliberate secondary must
   declare itself twice — non-default `qdrant_http_port`/`qdrant_grpc_port` AND an
   explicit `instance_id`. Either alone is an accident waiting to be adopted.
-- **`collection_strategy`** selects the layout: `shared` (default) | `per_project`.
+- **`collection_strategy`** selects the layout: `shared` | `per_project`.
+  `shared` is the code default when the key is absent at runtime; a clean
+  install and a migrated legacy config both write `per_project` explicitly.
   - `shared` — one collection named `markdown_kb`, project isolation by payload
     filter (`project_id` on every point). The v2 model, unchanged.
   - `per_project` — one collection per project, named from the project's
@@ -124,7 +136,9 @@ Local-first RAG system over documentation, with **opt-in** source-code and confi
 - **Source code** (`chunking/code.py`) — code-aware: Python via stdlib `ast` (classes, methods, functions, decorators, imports, constants, docstrings); brace languages (js/ts/java/go/cs/php/css/scss) via a brace-depth scanner; SQL by statement; shell/html generic. **Whole functions/classes are kept in one chunk** — only a single unit larger than `chunk_size` is split, signature-prefixed.
 - **Config/data** (`chunking/config_files.py`) — structure-aware: JSON/package.json by top-level key, YAML by top-level key, TOML/INI by `[section]`, others by line packing.
 - **chunk_size=400 tokens, chunk_overlap=100 tokens**
-- **Prepend context header** (`language file_name > symbol/heading path`) to chunk text before embedding; **store raw text** in payload for display.
+- **Prepend a context header** to chunk text before embedding — code and config
+  chunks get `language file_name > symbol path` (`chunking/common.py`), Markdown
+  chunks get the heading path only (`chunking/markdown.py`); **store raw text** in payload for display.
 - **Per-chunk metadata** stored in the Qdrant payload: `file_name`, `extension`, `language`, `chunk_type` (code|comment|config|documentation), `module` (project name), `class_name`, `function_name`, `symbols`, `imports`, `exports` (public symbols the chunk defines), `signature` (declaration line of the primary function/class).
 - **Language parsers are pluggable** — `chunking/code.register_language(language, extractor)` adds a language without editing `chunk_code_file`. Built-ins: Python (`ast`), brace scanner (js/ts/java/go/cs/php/css/scss/rust/kotlin/scala/swift/c/cpp), SQL; unregistered → generic.
 - **Deterministic chunk IDs** — `sha256(project_id::file_path::chunk_index)` formatted as UUID (shared helper `chunking/common.make_chunk_id`).
@@ -136,7 +150,9 @@ Local-first RAG system over documentation, with **opt-in** source-code and confi
 - **top_k=10** default
 
 ### Integration
-- **MCP server** for Claude CLI — exposes `search_knowledge_base`, `list_projects`, `index_status` tools
+- **MCP server** for Claude CLI — 6 core tools (`search_knowledge_base`,
+  `search_project_context`, `find_definition`, `secret_audit`, `list_projects`,
+  `index_status`) plus optional tools gated by `mcp_tools` (see below)
 - **Single-process constraint** — do not run indexer/watcher and MCP server simultaneously on the same Qdrant data directory
 
 ### Ignore Rules (Phase 1+)
@@ -150,42 +166,54 @@ Local-first RAG system over documentation, with **opt-in** source-code and confi
 Full decisions in `docs/decisions.md`. Key constraints:
 
 - **Single-process model** — the service process is the sole Qdrant owner. Watcher runs as a daemon thread. Encoder shared with `threading.RLock`.
-- **CLI dual-mode** — commands probe `localhost:21420/health` (1s timeout). If service responds, forward via HTTP. If not, fall back to direct Qdrant access (current behavior).
-- **MCP proxy mode** — MCP server probes service at startup. If available, becomes a thin HTTP proxy (instant startup). Otherwise falls back to direct mode (current 5-10s startup).
+- **CLI dual-mode** — commands probe the service's `/health` (1s timeout). If it
+  responds, forward via HTTP. Read commands fall back to direct access with the
+  embedded backend only; `rag index` and `rag watch` require the service, and
+  `rag rebuild` falls back only on `embedded`.
+- **MCP modes** — the MCP server answers the handshake at once and does no I/O
+  at startup. The first tool call probes the service (1s): `proxy` if it
+  answers; otherwise `direct` (embedded backend only, loads the model) or
+  `service_down` (managed/external — says to start the service and re-probes
+  every 2 s, so no restart is needed).
 - **Config resolution** — `RAG_CONFIG_PATH` env > `%LOCALAPPDATA%\RAGTools\config.toml` > `./ragtools.toml`. Env vars always override config file. TOML format.
 - **Data directory** — dev: `./data/` (current). Installed: `%LOCALAPPDATA%\RAGTools\`. Detected automatically.
-- **Service port** — `127.0.0.1:21420`, localhost-only, no auth. A request whose `Host` is not a loopback name, or a write carrying a foreign `Origin`, is refused before any route runs (`service/hostcheck.py`); `allowed_hosts` adds names. The routes and fields external clients read are a contract: `tests/test_http_contract_v1.py`, additive-only within major version 3.
-- **Logging** — service mode: `SafeRotatingFileHandler` (`service/logfiles.py`) at `{data_dir}/data/logs/service.log` (alongside Qdrant under `data/`; packaged: `%LOCALAPPDATA%\RAGTools\data\logs\service.log`), 10MB, 3 backups. **One writer only**: the supervisor's and the service child's raw stdout/stderr go to `service.stdout.log`, rotated at start. The engine's `qdrant.log` rotates only at engine start (5 backups) and drops actix's per-request access log via its `log_level` filter.
+- **Service port** — `127.0.0.1:21420` installed, `21421` from source
+  (`config._default_service_port`), localhost-only, no auth. A request whose `Host` is not a loopback name, or a write carrying a foreign `Origin`, is refused before any route runs (`service/hostcheck.py`); `allowed_hosts` adds names. The routes and fields external clients read are a contract: `tests/test_http_contract_v1.py`, additive-only within major version 3.
+- **Logging** — service mode: `SafeRotatingFileHandler` (`service/logfiles.py`) at `{data_dir}/logs/service.log` (`data_dir` already ends in `data`; packaged: `%LOCALAPPDATA%\RAGTools\data\logs\service.log`), 10MB, 3 backups. **One writer only**: the supervisor's and the service child's raw stdout/stderr go to `service.stdout.log`, rotated at start. The engine's `qdrant.log` rotates only at engine start (5 backups) and drops actix's per-request access log via its `log_level` filter.
 - **Startup** — Task Scheduler (Phase 5), not Startup Folder or Windows Service.
 
 ## Data Pipeline
 
 ```
-Scanner (scanner.py)           — discovers projects (each subdir of content_root = project_id)
-  → discover_markdown_files    — rglob("*.md"), skips SKIP_DIRS (.git, node_modules, .venv, etc.)
-Chunker (chunking/markdown.py) — splits by heading boundaries → paragraph → sentence fallback
+Scanner (scanner.py)           — scan_configured_projects: the [[projects]] in config,
+                                 filtered by mode, ignore rules, secrets, dependencies
+Chunker (chunking/dispatch.py) — chunk_file routes to markdown / code / config chunkers
 Encoder (embedding/encoder.py) — SentenceTransformer, encodes chunk.text (heading-enriched)
-Indexer (indexing/indexer.py)   — upserts PointStruct to Qdrant, tracks state in SQLite
-Searcher (retrieval/searcher.py) — query_points with optional project_id filter
+Owner (service/owner.py)       — windows of files → encode → upsert into the router's
+                                 collection; state in SQLite after the vectors land
+Searcher (retrieval/searcher.py) — query_points over the collection(s) the scope allows
 Formatter (retrieval/formatter.py) — formats results with confidence labels and source attribution
 ```
 
-**Project discovery convention:** each immediate subdirectory of `content_root` becomes a `project_id`. Directories starting with `.` or `_` are skipped.
+**Projects are explicit `[[projects]]` entries** (id + path + mode). The legacy
+convention — each immediate subdirectory of `content_root` is a project — survives
+only in `scanner.discover_projects` / `indexer.run_full_index`, used by the offline
+`rag rebuild` path.
 
 ## Key Commands
 
 ```bash
 pip install -e ".[dev]"           # Install with test dependencies
-rag index .                       # Incremental index (skips unchanged)
-rag index --full .                # Force full re-index
-rag index --project my_proj .     # Index single project
+rag index                         # Incremental index of the configured projects (needs the service)
+rag index --full                  # Force full re-index
+rag index --project my_proj       # Index single project
 rag search "query"                # Search knowledge base
 rag search "query" -p my_proj -k 5  # Filter by project, limit results
 rag status                        # Show collection stats
 rag doctor                        # Health check
 rag rebuild                       # Drop everything, re-index from scratch
 rag projects                      # List indexed projects with counts
-rag watch .                       # Auto-index on .md changes (Ctrl+C to stop)
+rag watch                         # Start the service's watcher (needs the service)
 rag serve                         # Start the MCP server (core + user-enabled optional tools)
 rag version                       # Show version
 rag selfcheck                     # Verify the INSTALLATION (version, autostart targets, stray processes)
@@ -289,7 +317,9 @@ python scripts/eval_retrieval.py --questions tests/fixtures/eval_questions.json 
   was removed: it silently lacked state tracking, incremental runs, delete
   detection, progress/cancellation, and secret redaction.)
 - Do NOT change the embedding model without planning a full rebuild
-- Do NOT suggest Docker, containers, server-mode Qdrant, cloud services, or hosted solutions
+- Do NOT suggest Docker, containers, cloud services, hosted solutions, or a Qdrant
+  server the user must install and run. The managed engine (`storage_backend =
+  "managed"`), which ragtools supervises itself, is the supported server mode.
 - Do NOT add cross-encoder reranking, hybrid search, or SPLADE — these are post-MVP. (The lightweight **priority reranker** in `retrieval/rerank.py` is allowed — it only adds a small additive bonus by `chunk_type`; it does not re-embed or call a second model.)
 - Do NOT open the Qdrant data directory from multiple processes — the service is the sole owner (see `docs/decisions.md` Decision 1)
 - Do NOT use React, npm, or any JS build step for the admin panel — htmx + Jinja2 only (see `docs/decisions.md` Decision 6)
@@ -322,9 +352,10 @@ implement, create endpoint, add API, modify workflow, extend module, enhance
 system, architecture review, refactor, bug fix, API modification* — call
 `search_project_context` (or `search_knowledge_base`) BEFORE generating an
 answer. Detection logic lives in `retrieval/feature_intent.py`
-(`detect_dev_intent`). The detector is **load-bearing**: when the query is a dev
-request it selects the codebase-first strategy; otherwise the tool falls back to
-a flat semantic search (no code-first bias).
+(`detect_dev_intent`). **Both production callers bypass it**: the MCP tool
+`search_project_context` and `/api/dev-search` pass `force_dev=True`, so they
+are always codebase-first. The detector decides the strategy only for a direct
+caller of `retrieval/dev_pipeline.py` that leaves `force_dev` False.
 
 **Discovery, not navigation:** `search_project_context` is **semantic
 discovery** — it finds *where* relevant code/docs likely live and *what
@@ -394,8 +425,9 @@ the agent doesn't call them for content queries.
 
 ### Constraint
 
-Do not run `rag index` while Claude CLI is using the MCP server — Qdrant local mode
-only allows one process at a time.
+With the embedded backend only one process may open the store. `rag index` and
+`rag watch` always go through the service, so this matters only for the offline
+paths (`rag rebuild` with the service stopped, MCP `direct` mode).
 
 ## Configuration
 
