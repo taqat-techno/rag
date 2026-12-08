@@ -453,8 +453,11 @@ jobs:
         # engine to leave alone, so that half lives in
         # `tests/test_upgrade_quiescence.py`.
         #
-        # 3.5.0 is the immediately preceding release and therefore the upgrade
-        # almost every existing user will actually perform. It is the closest
+        # 3.5.3 is the immediately preceding release and therefore the upgrade
+        # almost every existing user will actually perform. 3.5.0 held that
+        # place when this was written and kept it in this comment for three
+        # releases after it stopped being true, so 3.5.4 was about to ship with
+        # no leg starting where its users are. The n-1 leg is the closest
         # thing to a same-shape upgrade in the matrix — same storage layout,
         # same task registrations, same executables — which is exactly why it
         # proves the LEAST about the failure modes above and the MOST about the
@@ -462,7 +465,7 @@ jobs:
         # green n-1 leg is not evidence that a two-major-versions-old install
         # upgrades, and the older legs are not evidence that the common case
         # still works.
-        from: ["2.7.0", "3.0.1", "3.3.0", "3.4.0", "3.5.0"]
+        from: ["2.7.0", "3.0.1", "3.3.0", "3.4.0", "3.5.0", "3.5.3"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
