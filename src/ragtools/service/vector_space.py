@@ -176,9 +176,9 @@ def extract_vector(raw, vector_name: str | None):
     if raw is None:
         return None
     if isinstance(raw, dict):
-        if not vector_name:
-            return None
-        return _dense(raw.get(vector_name))
+        # A hybrid collection (3.6.0) returns its UNNAMED dense vector inside a
+        # dict, keyed ``""``, beside the lexical sparse vector.
+        return _dense(raw.get(vector_name or ""))
     if vector_name:
         return None
     return _dense(raw)
@@ -284,6 +284,13 @@ def _observed(client, collection: str, space: VectorSpace) -> VectorSpace:
         if raw is None:
             continue
         if isinstance(raw, dict):
+            raw = _without_sparse(raw)
+        if isinstance(raw, dict) and set(raw) == {""}:
+            # A hybrid collection: the unnamed dense vector beside a sparse
+            # one. Projected exactly like a dense-only collection's vector,
+            # which is what keeps the two kinds in ONE map.
+            raw = raw[""]
+        if isinstance(raw, dict):
             shapes.add("named")
             names.update(str(k) for k in raw)
             if len(raw) != 1:
@@ -322,6 +329,15 @@ def _observed(client, collection: str, space: VectorSpace) -> VectorSpace:
     if norms:
         space = replace(space, normalized=_normalized(norms))
     return space
+
+
+def _without_sparse(raw: dict) -> dict:
+    """``raw`` minus its sparse entries (the lexical channel of 3.6.0).
+
+    A sparse vector is not a point in the embedding space, so it is neither a
+    candidate for projection nor evidence of a second dense vector.
+    """
+    return {k: v for k, v in raw.items() if not hasattr(v, "indices")}
 
 
 def _normalized(norms: list[float]) -> bool | None:

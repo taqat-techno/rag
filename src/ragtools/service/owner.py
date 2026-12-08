@@ -2550,6 +2550,8 @@ class QdrantOwner:
         Each entry carries ``reachable`` so a single broken collection is
         visible instead of merely subtracting from the total.
         """
+        from ragtools.retrieval.fusion import collection_is_hybrid
+
         per: list[dict] = []
         total = 0
         unknown = False
@@ -2559,8 +2561,33 @@ class QdrantOwner:
                 unknown = True
             else:
                 total += count
-            per.append({**entry, "points": count, "reachable": count is not None})
+            per.append({
+                **entry, "points": count, "reachable": count is not None,
+                # Does this collection carry the lexical vector (3.6.0)? One
+                # built earlier answers dense-only until its next rebuild, and
+                # that must be visible rather than inferred. ``None`` when the
+                # collection could not be read — unknown, not "no".
+                "lexical": (collection_is_hybrid(self._client, entry["name"])
+                            if count is not None else None),
+            })
         return (None if unknown else total), per
+
+    def _retrieval_status(self, collections: list[dict]) -> dict:
+        """How queries are ranked, per the config AND per what the store holds.
+
+        ``mode`` is what was asked for; the counts say how much of the index
+        can honour it. ``hybrid`` mode over collections that all lack the
+        lexical vector ranks exactly like ``dense`` — said here, not left to
+        be discovered from the results.
+        """
+        mode = (getattr(self._settings, "retrieval_mode", "dense") or "dense").strip().lower()
+        flags = [c.get("lexical") for c in collections]
+        return {
+            "mode": mode,
+            "hybrid_collections": sum(1 for f in flags if f is True),
+            "dense_only_collections": sum(1 for f in flags if f is False),
+            "unknown_collections": sum(1 for f in flags if f is None),
+        }
 
     def _existing_collections(self) -> set | None:
         """Collection names the store currently holds, or ``None`` if unasked.
@@ -2703,6 +2730,7 @@ class QdrantOwner:
             "collection_name": self._router.display_name(),
             "collection_strategy": self._router.strategy,
             "collections": collections,
+            "retrieval": self._retrieval_status(collections),
             "storage": self.storage_info(),
             # The scale ceiling is a property of the ENGINE, not of the data:
             # on a real server there is no brute-force limit to warn about.

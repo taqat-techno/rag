@@ -83,6 +83,13 @@ class Capabilities:
     concurrent_readers: bool
     server_version: Optional[str] = None
     max_collections: Optional[int] = None
+    #: Can a query fuse the dense vector with the lexical sparse vector inside
+    #: the engine (Query API prefetch + ``Fusion.RRF``)? Measured 2026-12-08 on
+    #: qdrant-client 1.14.3 and 1.16.2: yes against the pinned 1.15.5 server
+    #: AND in embedded mode, with the sparse vector computed by our own code
+    #: (``retrieval/fusion.py``). What embedded mode lacks is the engine's
+    #: BM25-from-text inference, which ragtools does not use.
+    hybrid_fusion: bool = False
 
 
 #: Local/embedded mode limits, per the official qdrant-client source: search is
@@ -97,6 +104,7 @@ _EMBEDDED_CAPS = Capabilities(
     sparse_vectors=True,
     named_vectors=True,
     concurrent_readers=False,
+    hybrid_fusion=True,
 )
 
 #: A real Qdrant server (managed or external) supports the full feature set.
@@ -108,6 +116,7 @@ _SERVER_CAPS = Capabilities(
     sparse_vectors=True,
     named_vectors=True,
     concurrent_readers=True,
+    hybrid_fusion=True,
 )
 
 
