@@ -9,10 +9,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Planned for 3.5.4.
+Planned for 3.6.0.
+
+Search ranks by meaning and by exact words together, and chunks are sized to
+what the embedding model can actually read. Measured on 245 labelled queries
+against a real 23-project index (270,078 chunks): the right file was in the
+first 10 results for 90.2% of queries, against 83.3% on 3.5.3; for exact code
+symbols, 97.6% against 87.8%.
+
+**An existing index keeps working unchanged and gets none of this until it is
+re-indexed in full** (`rag rebuild`, or Rebuild in the admin panel). The lexical
+half of a collection cannot be added in place, so collections built before
+3.6.0 are searched exactly as before.
 
 ### Added
 
+- **Hybrid search** (#29). New collections carry a BM25 sparse vector beside
+  the dense one, and a query is ranked by fusing both (reciprocal-rank fusion).
+  It runs in the storage engine; no second model is loaded. `score` and
+  `confidence` in every response are still the dense cosine similarity and the
+  0.3 threshold still applies to it, so callers that read those numbers see
+  the same scale: the order of results changes, not their scores.
+  `retrieval_mode = "dense"` (`RAG_RETRIEVAL_MODE`) turns fusion off.
+- **A retrieval evaluation harness** (#27), `scripts/eval_retrieval.py`. It
+  scores a labelled query set against a synthetic corpus, a copy of an
+  installation, or a running service, saves a baseline, and fails when a
+  candidate regresses against it. It refuses to open a live installation's
+  data directory or its engine ports.
+- **An ONNX embedding runtime, off by default** (#32).
+  `encoder_backend = "onnx"` (`RAG_ENCODER_BACKEND`) computes embeddings
+  without PyTorch. On the real index, queries embedded by ONNX found the same
+  files in the first 10 as PyTorch for every query group. The default stays
+  `torch`; the published installers still bundle PyTorch.
 - **Dart / Flutter source is indexed.** `.dart` files were not in the language
   table, so a project in `code` or `general` mode silently skipped every one of
   them (a Flutter app with 204 Dart files indexed only its 38 config and doc
@@ -21,6 +49,32 @@ Planned for 3.5.4.
   (`*.g.dart`, `*.freezed.dart`, `*.mocks.dart`) and the `.dart_tool/` cache are
   ignored by default and labelled generated. Re-index a Flutter project after
   upgrading to pick its code up.
+
+### Changed
+
+- **Chunk size is counted by the embedding model's own tokenizer, and defaults
+  to 256 tokens with 64 of overlap** (#28). It was 400 and 100 *estimated*
+  tokens, while the model reads at most 256: the end of every long chunk was
+  embedded as nothing and could not be found by meaning. No chunk now exceeds
+  the model's window, context header included. A `chunk_size` above 256 in an
+  existing config still loads and saves; it is capped when chunking. Files are
+  re-chunked at the new size as they are re-indexed, so an index is mixed until
+  a full re-index.
+- **`retrieval_mode = "dense"` on a re-indexed 3.6.0 index ranks worse than
+  3.5.3 did** (80.0% against 83.3% in the first 10 on the same queries). The
+  smaller chunks rely on the lexical half. Treat `dense` as a fallback, not as
+  the previous behaviour.
+- **A new collection starts with 2 storage segments instead of one per CPU
+  core.** The engine reserves disk per segment, so on an 8-core machine a
+  53-chunk project occupied 705 MB; a freshly created collection now occupies
+  about 241 MB. Existing collections are not changed.
+
+### Fixed
+
+- **The encoder used the settings it was given.** It re-read configuration from
+  disk when constructed, so a service started with one configuration could
+  embed with another's runtime, and an installation whose on-disk config did
+  not validate could not index at all.
 
 ---
 
