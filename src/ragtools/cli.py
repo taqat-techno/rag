@@ -1261,16 +1261,27 @@ def service_install(
 
 
 @service_app.command("uninstall")
-def service_uninstall():
+def service_uninstall(
+    keep_config: bool = typer.Option(
+        False, "--keep-config",
+        help="Remove the task without recording the opt-out in the config "
+             "(used by the uninstaller, which must leave user data untouched)."),
+):
     """Remove automatic startup registration, and keep it removed."""
     from ragtools.service.startup import uninstall_task
     # Record the choice first: a packaged service re-registered a missing task
     # on every start, so removing it without recording why was undone at the
-    # next start (#56).
-    _record_autostart_choice(False)
+    # next start (#56). The uninstaller passes --keep-config: removing the
+    # product is not choosing "autostart off", and a silent uninstall must
+    # leave config.toml byte-for-byte as it was (verify_real_uninstall.py).
+    if not keep_config:
+        _record_autostart_choice(False)
     if uninstall_task():
-        console.print("[green]Startup task removed.[/green] "
-                      "The service will not re-register it; `rag service install` turns it back on.")
+        if keep_config:
+            console.print("[green]Startup task removed.[/green]")
+        else:
+            console.print("[green]Startup task removed.[/green] "
+                          "The service will not re-register it; `rag service install` turns it back on.")
     else:
         console.print("[yellow]Failed to remove startup task.[/yellow]")
         raise typer.Exit(1)
