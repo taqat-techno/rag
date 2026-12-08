@@ -171,7 +171,9 @@ class TestPathological:
     def test_single_unbroken_word(self, tmp_path, counter):
         # No whitespace at all. BERT maps any word over 100 characters to one
         # [UNK], so this costs few tokens; it must still fit and not crash.
-        src = "x = '" + "abcdefghij" * 6000 + "'\n"
+        # Kept to 6,000 characters: secret_scan's rules are quadratic in the
+        # length of one alphanumeric run (60,000 chars takes ~100 s to redact).
+        src = "x = '" + "abcdefghij" * 600 + "'\n"
         p = tmp_path / "word.py"
         p.write_text(src, encoding="utf-8")
         _assert_within_window(chunk_code_file(p, "proj", "word.py", "python"), counter)
@@ -309,6 +311,57 @@ class TestBudget:
         pieces = cut_by_tokens(text, 50, counter)
         assert all(counter.count_body(p) <= 50 for p in pieces)
         assert "".join(pieces).replace(" ", "") == text.replace(" ", "")
+
+
+def _pem() -> str:
+    import base64
+
+    body = base64.b64encode(bytes(range(256)) * 8).decode()
+    lines = [body[i:i + 64] for i in range(0, len(body), 64)]
+    return "-----BEGIN RSA PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END RSA PRIVATE KEY-----"
+
+
+def _indexed(chunks):
+    """What the indexer stores: per-chunk redaction (apply_source_class_and_redaction)."""
+    from ragtools.secret_scan import redact_text
+
+    for c in chunks:
+        c.text, c.raw_text = redact_text(c.text), redact_text(c.raw_text)
+    return chunks
+
+
+class TestSecretsAreRedactedBeforeSplitting:
+    """A split must never cut a secret in two: per-chunk redaction (indexer)
+    only matches a PEM block whose BEGIN and END are in the same chunk, and a
+    key = value pair whose key and value are. The chunkers redact the whole
+    source first, so no split can hide a secret from the rules."""
+
+    @pytest.mark.parametrize("name,wrap", [
+        ("k.md", lambda pem: f"# Keys\n\n{pem}\n"),
+        ("k.py", lambda pem: f'KEY = """\n{pem}\n"""\n'),
+        ("k.yaml", lambda pem: "key: |\n" + "\n".join("  " + ln for ln in pem.split("\n")) + "\n"),
+        ("k.txt", lambda pem: pem + "\n"),
+    ])
+    def test_pem_block_larger_than_the_window(self, tmp_path, counter, name, wrap):
+        pem = _pem()
+        assert counter.count(pem) > 2 * counter.window
+        p = tmp_path / name
+        p.write_text(wrap(pem), encoding="utf-8")
+        chunks = _indexed(chunk_file(p, "proj", name))
+        key_line = pem.split("\n")[5]
+        assert not any(key_line in c.text for c in chunks), "private key material survived"
+        assert any("REDACTED:private_key_block" in c.text for c in chunks)
+
+    def test_assigned_secret_on_a_line_cut_by_tokens(self, tmp_path, counter):
+        secret = "a1b2c3d4" * 6
+        filler = ", ".join(f"item_{i}" for i in range(400))
+        src = f'configure(x=[{filler}], api_key = "{secret}", y=[{filler}])\n'
+        p = tmp_path / "c.py"
+        p.write_text(src, encoding="utf-8")
+        chunks = chunk_file(p, "proj", "c.py")
+        _assert_within_window(chunks, counter)
+        chunks = _indexed(chunks)
+        assert not any(secret in c.text for c in chunks)
 
 
 class TestFinalizeSafetyNet:

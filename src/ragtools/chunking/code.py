@@ -43,6 +43,7 @@ from ragtools.chunking.budget import Budget, _cut_counted, finalize_chunks, pack
 from ragtools.chunking.common import HEADER_SEP, build_chunk, chunk_header
 from ragtools.chunking.languages import CODE, COMMENT
 from ragtools.models import Chunk
+from ragtools.secret_scan import redact_text
 
 #: Marks a continuation piece of a split unit, after the repeated signature.
 _CONT_MARK = "# ... (continued)"
@@ -121,6 +122,11 @@ def chunk_code_file(
     budget = budget or Budget(chunk_size, chunk_overlap)
     module = module or project_id
     source = file_path.read_text(encoding="utf-8", errors="replace")
+    # Redact the WHOLE source before any split. The indexer redacts each chunk
+    # too, but a rule can only match text that is in one chunk: a PEM block
+    # (BEGIN..END) or a key = value pair cut across a boundary would pass it.
+    # Real-token sizing splits far more often than the old estimate did.
+    source = redact_text(source)
     if not source.strip():
         return []
 

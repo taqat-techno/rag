@@ -12,6 +12,7 @@ from pathlib import Path
 from ragtools.chunking.budget import Budget, finalize_chunks, split_text
 from ragtools.chunking.metadata import extract_frontmatter
 from ragtools.models import Chunk
+from ragtools.secret_scan import redact_text
 
 # Pre-compiled regex patterns for hot paths
 _HEADING_RE = re.compile(r'^(#{1,6})\s+(.+)$', re.MULTILINE)
@@ -53,6 +54,11 @@ def chunk_markdown_file(
     """
     budget = budget or Budget(chunk_size, chunk_overlap)
     metadata, body = extract_frontmatter(file_path)
+    # Redact the WHOLE source before any split. The indexer redacts each chunk
+    # too, but a rule can only match text that is in one chunk: a PEM block
+    # (BEGIN..END) or a key = value pair cut across a boundary would pass it.
+    # Real-token sizing splits far more often than the old estimate did.
+    body = redact_text(body)
     sections = _split_by_headings(body)
 
     chunks = []
