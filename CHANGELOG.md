@@ -13,6 +13,62 @@ _Nothing yet._
 
 ---
 
+## [3.5.4] — 2026-12-08
+
+A patch release: two ways an index could lose data are closed, CLI commands
+that crashed or said something untrue are fixed, autostart can be turned off,
+and the documentation matches the code. No state-database or Qdrant format
+change. One config key changes meaning: `[startup] enabled` is now read (see
+Changed).
+
+### Fixed
+
+- **An all-projects index run no longer purges projects it did not scan**
+  (#54). A project that was disabled, or whose folder was missing (an
+  unplugged drive, a renamed folder), had its whole index deleted by the next
+  all-projects incremental run, because its files were absent from the scan.
+  Those projects' rows are now left alone.
+- **Offline `rag rebuild` rebuilds the configured projects** (#51). With the
+  service stopped it deleted the store and state DB, then re-indexed through
+  the legacy v1 pipeline, which treats every subdirectory of `content_root` as
+  a project: the real index was replaced by whatever folders sat under the
+  current directory. It now rebuilds `[[projects]]` through the same pipeline
+  the service uses.
+- **`rag ignore list` and `rag ignore test` work again** (#52); both raised
+  `TypeError`. New `--project <id>` applies the rules the scanner uses for that
+  project (its folder, global + project patterns, secret allowlist). Without
+  it, a folder is checked against global rules only, and the output says so.
+  `test` also reports secret-bearing files.
+- **`rag project remove` says what will happen to the index** (#53). It
+  promised "Indexed data will be kept" while the service deletes it. With the
+  service running the prompt now says the data will be deleted; offline (only
+  the config changes) it says the data is not deleted now.
+- **`rag service install` reports failure** (#55). A failed registration
+  printed "installed"; it now exits 1. It prints the registered task name and
+  command instead of stale literals.
+- **Autostart can be turned off** (#56). A packaged service re-registered a
+  removed login task on every start, and the installer's "Start automatically"
+  box was overridden on first boot. `rag service uninstall` and an unticked
+  installer box now record the opt-out, and the service respects it.
+- **Implicit search scope on case-sensitive volumes and network paths**
+  (`/api/scope`, added in 3.5.3). Folder case is judged by the filesystem
+  (device + inode), not by the platform. A network (UNC) or relative `cwd` is
+  never passed to `stat`, so an unauthenticated caller cannot make the service
+  open an SMB connection to a host it names.
+
+### Changed
+
+- **`[startup] enabled` (`startup_enabled`) is tri-state.** Unset (the new
+  default, and every existing config): a packaged service registers its login
+  task on first boot, as before. `false`: it never re-registers one. `true`:
+  written by `rag service install`. Through 3.5.3 the default was `false` and
+  the key was never read. `GET /api/config` reports `null` when unset.
+- **Documentation** (#42): every wiki page re-validated against the code;
+  `CLAUDE.md`, `RELEASING.md` and docstrings corrected where they
+  contradicted it.
+
+---
+
 ## [3.5.3] — 2026-12-07
 
 A patch release: MCP sessions start fast and stay connected when the service is
