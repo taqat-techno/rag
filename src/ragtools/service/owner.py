@@ -321,7 +321,7 @@ class QdrantOwner:
         self._eligibility_cache: tuple[float, dict] | None = None
         self._settings = settings
         self._client = client or settings.get_qdrant_client()
-        self._encoder = Encoder(settings.embedding_model)
+        self._encoder = Encoder(settings.embedding_model, backend=settings.encoder_backend)
 
         # Global ignore rules (per-project merging happens at scan time)
         self._ignore_rules = IgnoreRules(

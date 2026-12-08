@@ -488,7 +488,7 @@ def run_full_index(
     if client is None:
         client = settings.get_qdrant_client()
     if encoder is None:
-        encoder = Encoder(settings.embedding_model)
+        encoder = Encoder(settings.embedding_model, backend=settings.encoder_backend)
 
     router, _registry, _frameworks = build_router(settings)
     try:
@@ -583,7 +583,7 @@ def run_incremental_index(
     from ragtools.collection_router import build_router
 
     client = settings.get_qdrant_client()
-    encoder = Encoder(settings.embedding_model)
+    encoder = Encoder(settings.embedding_model, backend=settings.encoder_backend)
     state = IndexState(settings.state_db)
 
     # The CLI writes vectors too, so it resolves collections exactly the way the

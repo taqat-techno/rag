@@ -237,7 +237,7 @@ def search(
             from ragtools.retrieval.searcher import Searcher
 
             client = settings.get_qdrant_client()
-            encoder = Encoder(settings.embedding_model)
+            encoder = Encoder(settings.embedding_model, backend=settings.encoder_backend)
             # Routed, exactly as the service routes. An unrouted offline search
             # under per_project reads the legacy collection name, which names
             # nothing — so `rag search` reported "no results" for the same

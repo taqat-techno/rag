@@ -293,7 +293,7 @@ def _enter_direct_mode() -> None:
         from pathlib import Path
         from ragtools.embedding.encoder import Encoder
 
-        _encoder = Encoder(_settings.embedding_model)
+        _encoder = Encoder(_settings.embedding_model, backend=_settings.encoder_backend)
 
         qdrant_path = Path(_settings.qdrant_path)
         if not qdrant_path.exists():
