@@ -9,7 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-_Nothing yet._
+Planned for 3.5.4.
+
+### Added
+
+- **Dart / Flutter source is indexed.** `.dart` files were not in the language
+  table, so a project in `code` or `general` mode silently skipped every one of
+  them (a Flutter app with 204 Dart files indexed only its 38 config and doc
+  files). They are now classified as code and chunked by the brace-language
+  extractor, with class and function names as symbols. Generated Dart
+  (`*.g.dart`, `*.freezed.dart`, `*.mocks.dart`) and the `.dart_tool/` cache are
+  ignored by default and labelled generated. Re-index a Flutter project after
+  upgrading to pick its code up.
 
 ---
 

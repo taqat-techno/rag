@@ -40,7 +40,8 @@ _DEPENDENCY_DIRS = [
 
 # Build / generated output (any depth).
 _GENERATED_PATTERNS = [
-    "dist/", "build/", "out/", ".next/", ".nuxt/", "target/",
+    "dist/", "build/", "out/", ".next/", ".nuxt/", "target/", ".dart_tool/",
+    "*.g.dart", "*.freezed.dart", "*.mocks.dart",
     "coverage/", "__generated__/", "generated/",
     "*.min.js", "*.min.css", "*.bundle.js", "*.map",
     # S8/B23: vendored libraries and machine-generated export dumps that an
