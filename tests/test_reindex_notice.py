@@ -166,3 +166,31 @@ def test_the_remedy_the_notice_names_is_the_one_that_works(upgraded):
         assert retrieval["reindex_needed"] is True
         assert "rag storage strategy per_project" in retrieval["notice"]
         assert "Run a full rebuild" not in retrieval["notice"]
+
+
+def test_an_empty_leftover_of_a_removed_project_does_not_ask_for_a_rebuild(upgraded):
+    """Seen on the first real upgrade: two empty collections belonging to
+    projects no longer in the config kept the notice up after a full rebuild.
+    A rebuild walks the enabled projects and never touches them, so the notice
+    could not be cleared by doing what it said.
+    """
+    owner, _client, _layout, _names = upgraded
+    hybrid = {"name": "proj_live", "kind": "project", "project": "project_a",
+              "points": 40, "reachable": True, "lexical": True}
+    leftover = {"name": "proj_removed", "kind": "project",
+                "project": "no-longer-configured", "points": 0,
+                "reachable": True, "lexical": False}
+
+    retrieval = owner._retrieval_status([hybrid, leftover])
+    # Still COUNTED honestly as dense-only...
+    assert retrieval["dense_only_collections"] == 1
+    # ...but not something the user is told to rebuild for.
+    assert retrieval["reindex_needed"] is False
+    assert retrieval["notice"] == ""
+
+    # Negative controls: the same collection matters as soon as it holds
+    # searchable content, or belongs to a project that is still configured.
+    assert owner._retrieval_status(
+        [hybrid, dict(leftover, points=12)])["reindex_needed"] is True
+    assert owner._retrieval_status(
+        [hybrid, dict(leftover, project="project_b")])["reindex_needed"] is True

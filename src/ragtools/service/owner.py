@@ -2632,8 +2632,24 @@ class QdrantOwner:
         # place, and until this was added the only trace of that was a count
         # in a JSON payload: the user upgraded for better search, got the
         # search they already had, and nothing anywhere said why.
+        #
+        # NOT every dense-only collection is the user's problem. The registry
+        # keeps a row, and the store an empty collection, for a project that
+        # was removed from the config; a rebuild walks the ENABLED projects and
+        # never touches it. Counting it left the first really-upgraded install
+        # showing "2 of 31 collections... run a full rebuild" immediately after
+        # a 72-minute rebuild that had converted everything searchable — an
+        # instruction that could be followed forever without clearing it.
+        configured = {p.id for p in (self._settings.projects or [])}
+
+        def _matters(c: dict) -> bool:
+            if c.get("kind") != "project":
+                return True          # the shared collection, a framework corpus
+            return bool(c.get("points")) or c.get("project") in configured
+
         pending = [c.get("project") or c.get("name") or "?"
-                   for c in collections if c.get("lexical") is False]
+                   for c in collections
+                   if c.get("lexical") is False and _matters(c)]
         return {
             "mode": mode,
             "hybrid_collections": sum(1 for f in flags if f is True),
@@ -2641,7 +2657,8 @@ class QdrantOwner:
             "unknown_collections": sum(1 for f in flags if f is None),
             "reindex_needed": mode == "hybrid" and bool(pending),
             "reindex_pending": pending if mode == "hybrid" else [],
-            "notice": reindex_notice(mode, pending, len(flags),
+            "notice": reindex_notice(mode, pending,
+                                     sum(1 for c in collections if _matters(c)),
                                      per_project=self._router.is_per_project),
         }
 
