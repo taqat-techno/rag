@@ -181,3 +181,196 @@ def test_a_project_removed_during_its_rebuild_is_not_brought_back(tmp_path, monk
     assert not leftovers, f"staging collection(s) left behind: {leftovers}"
     # The project that was NOT removed was rebuilt normally.
     assert [p.id for p in survivor] == stats["projects"]
+
+
+# --------------------------------------------------------------------------
+# One very large file
+#
+# Found on the second real rebuild (rc.3): the lock was given back between
+# FILES, and one file produced 37,209 chunks. Search stopped for the ten
+# minutes that file took to encode. A file is not a small enough unit; the
+# model slice is. These tests pause indexing BETWEEN TWO SLICES OF ONE FILE.
+# --------------------------------------------------------------------------
+
+def _owner_with_a_large_file(tmp_path, layout: str):
+    from ragtools.config import ProjectConfig, Settings
+    from ragtools.service.owner import QdrantOwner
+
+    root = tmp_path / "big"
+    root.mkdir()
+    (root / "small.md").write_text(
+        "# Notes\n\n## Backend architecture\n\nThe backend architecture is a "
+        "service with a queue and a store.\n", encoding="utf-8")
+    sections = "\n\n".join(
+        f"## Story {n}\n\nAs a user of module {n} I want report number {n} "
+        f"exported so that review {n} can be completed on time."
+        for n in range(300))
+    (root / "stories.md").write_text("# User stories\n\n" + sections + "\n",
+                                     encoding="utf-8")
+    settings = Settings(
+        content_root=str(tmp_path), state_db=str(tmp_path / "state.db"),
+        data_dir=str(tmp_path / "data"), collection_strategy=layout,
+        retrieval_mode="hybrid",
+        projects=[ProjectConfig(id="big", path=str(root))])
+    return QdrantOwner(settings=settings, client=Settings.get_memory_client())
+
+
+def _pause_between_model_slices(owner, monkeypatch, worker_ref, at_call: int = 2):
+    """Stop the indexing thread before it takes the model for its Nth slice."""
+    lock = owner._encoder._model_lock
+    real = lock.indexing
+    paused, release = threading.Event(), threading.Event()
+    calls = {"n": 0}
+
+    def gated():
+        if threading.current_thread() is worker_ref.get("t"):
+            calls["n"] += 1
+            if calls["n"] == at_call:
+                paused.set()
+                assert release.wait(60), "the test never released indexing"
+        return real()
+
+    monkeypatch.setattr(lock, "indexing", gated)
+    return paused, release
+
+
+def _search_must_answer(owner, why: str):
+    found: dict = {}
+
+    def _search():
+        try:
+            found["results"] = owner.search("backend architecture", project_id="big")
+        except BaseException as exc:  # noqa: BLE001
+            found["error"] = exc
+
+    searcher = threading.Thread(target=_search, daemon=True)
+    searcher.start()
+    searcher.join(SEARCH_DEADLINE)
+    assert not searcher.is_alive(), why
+    assert "error" not in found, found.get("error")
+    return found["results"]
+
+
+@pytest.mark.parametrize("layout", ["shared", "per_project"])
+def test_search_answers_while_one_large_file_is_being_encoded_in_a_rebuild(
+        tmp_path, monkeypatch, layout):
+    owner = _owner_with_a_large_file(tmp_path, layout)
+    owner.run_full_index()
+    worker_ref: dict = {}
+    paused, release = _pause_between_model_slices(owner, monkeypatch, worker_ref)
+    outcome: dict = {}
+
+    def _rebuild():
+        try:
+            outcome["stats"] = owner.rebuild()
+        except BaseException as exc:  # noqa: BLE001
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=_rebuild, daemon=True)
+    worker_ref["t"] = worker
+    worker.start()
+    try:
+        assert paused.wait(60), f"indexing never reached a second slice: {outcome}"
+        results = _search_must_answer(
+            owner, "search did not answer while ONE file was part-way through "
+                   "encoding — the owner lock is held across the encode")
+        assert results, "search answered, but with nothing"
+        assert worker.is_alive(), "the rebuild had already finished"
+    finally:
+        release.set()
+        worker.join(120)
+    assert "error" not in outcome, outcome.get("error")
+    assert outcome["stats"]["status"] == "completed", outcome["stats"]
+    assert outcome["stats"]["failed_projects"] == []
+    assert owner.search("report exported review", project_id="big")
+
+
+@pytest.mark.parametrize("layout", ["shared", "per_project"])
+def test_search_answers_while_one_large_file_is_being_encoded_in_an_ordinary_index(
+        tmp_path, monkeypatch, layout):
+    """The same file, edited on an ordinary day: the incremental run encodes it
+    in one window, and that window used to hold the lock for the whole encode."""
+    owner = _owner_with_a_large_file(tmp_path, layout)
+    owner.run_full_index()
+    big = tmp_path / "big" / "stories.md"
+    big.write_text(big.read_text(encoding="utf-8").replace("exported", "printed"),
+                   encoding="utf-8")
+    worker_ref: dict = {}
+    paused, release = _pause_between_model_slices(owner, monkeypatch, worker_ref)
+    outcome: dict = {}
+
+    def _index():
+        try:
+            outcome["stats"] = owner.run_incremental_index()
+        except BaseException as exc:  # noqa: BLE001
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=_index, daemon=True)
+    worker_ref["t"] = worker
+    worker.start()
+    try:
+        assert paused.wait(60), f"indexing never reached a second slice: {outcome}"
+        _search_must_answer(
+            owner, "search did not answer while a changed large file was "
+                   "part-way through encoding in an incremental run")
+        assert worker.is_alive(), "the index run had already finished"
+    finally:
+        release.set()
+        worker.join(120)
+    assert "error" not in outcome, outcome.get("error")
+    assert not outcome["stats"].get("busy"), outcome["stats"]
+    assert owner.search("report printed review", project_id="big")
+
+
+def test_slicing_does_not_change_what_is_encoded(tmp_path):
+    """Slices are encoded longest-first and put back in the caller's order."""
+    import numpy as np
+
+    from ragtools.embedding.encoder import Encoder
+
+    encoder = Encoder()
+    texts = [("word " * (1 + (n * 7) % 40)).strip() + f" item {n}" for n in range(150)]
+    sliced = encoder.encode_batch(texts, batch_size=16)
+    whole = encoder.encode_batch(texts, batch_size=len(texts))
+    assert sliced.shape == whole.shape == (150, encoder.dimension)
+    assert np.allclose(sliced, whole, atol=1e-4)
+
+
+def test_indexing_does_not_take_the_model_while_a_query_is_waiting():
+    """A plain lock is not enough: the indexing thread gives it back between
+    slices and takes it straight back, and the waiting query can lose that race
+    every time. So indexing must stand aside while a query is registered — even
+    when the lock itself is free, which is the state this test sets up."""
+    from ragtools.embedding.encoder import _ModelLock
+
+    lock = _ModelLock()
+    with lock._gate:
+        lock._queries += 1             # a query has announced itself
+    entered = threading.Event()
+
+    def indexing():
+        with lock.indexing():
+            entered.set()
+
+    indexer = threading.Thread(target=indexing, daemon=True)
+    indexer.start()
+    assert not entered.wait(0.5), "indexing took the model ahead of a waiting query"
+    with lock._gate:                   # the query finishes
+        lock._queries -= 1
+        lock._gate.notify_all()
+    assert entered.wait(10), "indexing never resumed after the query finished"
+    indexer.join(10)
+
+
+def test_indexing_is_not_stopped_forever_by_a_stream_of_queries(monkeypatch):
+    from ragtools.embedding.encoder import _ModelLock
+
+    monkeypatch.setattr(_ModelLock, "_DEFER_SECONDS", 0.2)
+    lock = _ModelLock()
+    with lock._gate:
+        lock._queries += 1             # never goes away
+    entered = threading.Event()
+    indexer = threading.Thread(
+        target=lambda: (lock.indexing().__enter__(), entered.set()), daemon=True)
+    indexer.start()
+    assert entered.wait(10), "indexing deferred to queries without limit"

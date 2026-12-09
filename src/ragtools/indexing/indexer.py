@@ -6,6 +6,7 @@ Ignore rules are applied by the scanner — the indexer does NOT re-check.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -418,6 +419,7 @@ def index_file(
     chunk_overlap: int | None = None,
     secret_allowlist: tuple[str, ...] = (),
     window_stats: dict | None = None,
+    write_lock=None,
 ) -> int:
     """Index a single file: chunk -> embed -> upsert.
 
@@ -471,7 +473,12 @@ def index_file(
     embeddings = encoder.encode_batch(texts)
 
     points = chunks_to_points(chunks, embeddings, file_hash)
-    upsert_points(client, collection_name, points)
+    # Only the write is serialised with the caller's other users of `client`.
+    # Chunking and encoding above need nothing shared but the encoder, which
+    # locks itself per slice; holding `write_lock` across them is what stopped
+    # search for ten minutes while one 37,209-chunk file was encoded.
+    with write_lock if write_lock is not None else contextlib.nullcontext():
+        upsert_points(client, collection_name, points)
 
     return len(chunks)
 

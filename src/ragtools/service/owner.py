@@ -585,18 +585,20 @@ class QdrantOwner:
         if not prepared:
             return
 
+        all_chunks = []
+        chunk_map = []          # (start, count, pid, rel_path, hash)
+        for pid, relative_path, file_hash, chunks in prepared:
+            chunk_map.append((len(all_chunks), len(chunks), pid,
+                              relative_path, file_hash))
+            all_chunks.extend(chunks)
+
+        # Encoded BEFORE the lock, never under it: this is the slow part of a
+        # window and search takes the same lock. The encoder locks itself.
+        embeddings = self._encoder.encode_batch([c.text for c in all_chunks])
+
         with self._lock:
             state = IndexState(self._settings.state_db)
             try:
-                all_chunks = []
-                chunk_map = []          # (start, count, pid, rel_path, hash)
-                for pid, relative_path, file_hash, chunks in prepared:
-                    chunk_map.append((len(all_chunks), len(chunks), pid,
-                                      relative_path, file_hash))
-                    all_chunks.extend(chunks)
-
-                embeddings = self._encoder.encode_batch([c.text for c in all_chunks])
-
                 by_collection: dict[str, list] = {}
                 stale: dict[str, list[str]] = {}
                 for start, count, pid, relative_path, file_hash in chunk_map:
@@ -864,13 +866,14 @@ class QdrantOwner:
                     prepared.append((rel, chunks))
             if not prepared:
                 return
+            all_chunks = []
+            spans = []
+            for rel, chunks in prepared:
+                spans.append((len(all_chunks), len(chunks), rel))
+                all_chunks.extend(chunks)
+            # Encoded outside the lock, as in `_flush_window`.
+            embeddings = self._encoder.encode_batch([c.text for c in all_chunks])
             with self._lock:
-                all_chunks = []
-                spans = []
-                for rel, chunks in prepared:
-                    spans.append((len(all_chunks), len(chunks), rel))
-                    all_chunks.extend(chunks)
-                embeddings = self._encoder.encode_batch([c.text for c in all_chunks])
                 points = []
                 for start, count, rel in spans:
                     points.extend(chunks_to_points(
@@ -2493,21 +2496,22 @@ class QdrantOwner:
             # Hashed OUTSIDE the lock: it is a file read, it needs nothing
             # shared, and it is the gap a waiting search gets in through.
             file_hash = IndexState.hash_file(file_path)
-            # One file per acquisition. The encoder and the client are shared
-            # with search, so the write itself stays serialised; what changed
-            # is that the lock is given back between files instead of once at
-            # the end of every project.
-            with self._lock:
-                count = index_file(
-                    client=self._client,
-                    encoder=self._encoder,
-                    collection_name=collection,
-                    project_id=pid,
-                    file_path=file_path,
-                    relative_path=relative_path,
-                    chunk_size=self._settings.chunk_size,
-                    chunk_overlap=self._settings.chunk_overlap,
-                )
+            # The lock covers this file's WRITE only (`write_lock`). Chunking
+            # and encoding run outside it: the encoder serialises itself per
+            # slice and lets a waiting query go first. Holding the lock for the
+            # whole file stopped search for ten minutes on one 37,209-chunk
+            # file — per-file was not a small enough unit.
+            count = index_file(
+                client=self._client,
+                encoder=self._encoder,
+                collection_name=collection,
+                project_id=pid,
+                file_path=file_path,
+                relative_path=relative_path,
+                chunk_size=self._settings.chunk_size,
+                chunk_overlap=self._settings.chunk_overlap,
+                write_lock=self._lock,
+            )
             rows.append((relative_path, pid, file_hash, count))
             chunks_indexed += count
         return rows, len(rows), chunks_indexed

@@ -85,10 +85,15 @@ which of two things to do:
 - **Search keeps answering during a rebuild.** A rebuild held the service lock
   from its first file to its last, and every search needs that lock, so search
   returned nothing until the rebuild finished: 72 minutes on a 29-project
-  index. The lock is now taken per file while a replacement is built, and once
-  for the swap. A project removed or re-pointed while its replacement is being
+  index. The lock is now taken only to write each file's vectors while a
+  replacement is built, and once for the swap. A project removed or re-pointed while its replacement is being
   built is no longer adopted; that project is reported as failed and keeps
   whatever it had.
+- **One very large file no longer stops search while it is indexed.** Text was
+  embedded while holding the lock search needs, in a rebuild and in ordinary
+  indexing alike, so a single file of 37,209 chunks stopped search for ten
+  minutes. Embedding now happens outside that lock, 64 chunks at a time, and a
+  waiting search goes ahead of the next 64.
 - **The encoder used the settings it was given.** It re-read configuration from
   disk when constructed, so a service started with one configuration could
   embed with another's runtime, and an installation whose on-disk config did

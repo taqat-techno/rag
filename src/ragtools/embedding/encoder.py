@@ -255,6 +255,46 @@ def load_onnx_model(model_name, *, cache_folder=None):
     return model
 
 
+class _ModelLock:
+    """Serialises use of the model, and lets a query go ahead of indexing.
+
+    The model is shared between search (one query at a time, wants an answer in
+    milliseconds) and indexing (thousands of chunks from one file). A plain lock
+    is not enough: the indexing thread releases it between slices and takes it
+    straight back, so a waiting query can lose that race indefinitely. Indexing
+    therefore stands aside while any query is waiting or running.
+    """
+
+    #: How long indexing defers to queries before taking its turn anyway, so a
+    #: steady stream of queries cannot stop indexing altogether.
+    _DEFER_SECONDS = 5.0
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._gate = threading.Condition()
+        self._queries = 0
+
+    @contextlib.contextmanager
+    def query(self):
+        with self._gate:
+            self._queries += 1
+        try:
+            with self._lock:
+                yield
+        finally:
+            with self._gate:
+                self._queries -= 1
+                if not self._queries:
+                    self._gate.notify_all()
+
+    @contextlib.contextmanager
+    def indexing(self):
+        with self._gate:
+            self._gate.wait_for(lambda: not self._queries, timeout=self._DEFER_SECONDS)
+        with self._lock:
+            yield
+
+
 class Encoder:
     """One embedding model, under the runtime ``encoder_backend`` selects.
 
@@ -275,6 +315,7 @@ class Encoder:
             self.dimension = self.model.get_sentence_embedding_dimension()
         self._query_cache: OrderedDict[str, np.ndarray] = OrderedDict()
         self._cache_lock = threading.Lock()
+        self._model_lock = _ModelLock()
 
     def metadata(self):
         """Declare this backend's model identity for collection enforcement (A5).
@@ -303,14 +344,37 @@ class Encoder:
 
         Returns:
             numpy array of shape (len(texts), dimension)
+
+        The model is held for one slice of ``batch_size`` texts at a time, not
+        for the whole list. One file can be tens of thousands of chunks — ten
+        minutes of encoding — and a search needs this same model to embed its
+        query. Callers must NOT wrap this call in a lock that search also takes.
         """
+        if len(texts) <= batch_size:
+            with self._model_lock.indexing():
+                return self._encode_slice(texts, batch_size)
+
+        # Longest first, as Sentence Transformers does internally, so each slice
+        # pads to a similar length; the original order is restored at the end.
+        order = sorted(range(len(texts)), key=lambda i: len(texts[i]), reverse=True)
+        out = None
+        for start in range(0, len(order), batch_size):
+            idx = order[start : start + batch_size]
+            with self._model_lock.indexing():
+                part = np.asarray(self._encode_slice([texts[i] for i in idx], batch_size))
+            if out is None:
+                out = np.empty((len(texts), part.shape[1]), dtype=part.dtype)
+            out[idx] = part
+        return out
+
+    def _encode_slice(self, texts: list[str], batch_size: int) -> np.ndarray:
         if self.backend == BACKEND_ONNX:
             return self.model.encode_batch(texts, batch_size=batch_size)
         return self.model.encode(
             texts,
             batch_size=batch_size,
             normalize_embeddings=True,
-            show_progress_bar=len(texts) > 100,
+            show_progress_bar=False,
             convert_to_numpy=True,
         )
 
@@ -325,14 +389,15 @@ class Encoder:
                 self._query_cache.move_to_end(query)
                 return self._query_cache[query]
 
-        if self.backend == BACKEND_ONNX:
-            embedding = self.model.encode_batch([query])[0]
-        else:
-            embedding = self.model.encode(
-                query,
-                normalize_embeddings=True,
-                convert_to_numpy=True,
-            )
+        with self._model_lock.query():
+            if self.backend == BACKEND_ONNX:
+                embedding = self.model.encode_batch([query])[0]
+            else:
+                embedding = self.model.encode(
+                    query,
+                    normalize_embeddings=True,
+                    convert_to_numpy=True,
+                )
         with self._cache_lock:
             self._query_cache[query] = embedding
             if len(self._query_cache) > _QUERY_CACHE_SIZE:

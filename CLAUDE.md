@@ -333,7 +333,12 @@ python scripts/eval_retrieval.py --questions tests/fixtures/eval_questions.json 
   search takes it. `rebuild` held it from first file to last and the first real
   3.6.0 upgrade had no search for 72 minutes, while the upgrade notice told
   users to do exactly that. `_index_mutex` is what excludes another indexing
-  run; `_lock` is for one write (a window, a file, a swap). The cost of
+  run; `_lock` is for one WRITE (a window's upsert, a file's upsert, a swap)
+  — never for chunking or encoding. Per-file was tried and was not small
+  enough: one 37,209-chunk file stopped search for ten minutes. The encoder
+  locks itself per 64-text slice and lets a waiting query go first
+  (`embedding/encoder._ModelLock`); do not wrap `encode_batch` in a lock search
+  also takes. The cost of
   releasing it is that the world can change in between, so re-check before
   adopting anything built outside it (`_refuse_swap_if_project_moved`).
 - Do NOT discard the return value of `run_full_index`. It takes the index mutex
