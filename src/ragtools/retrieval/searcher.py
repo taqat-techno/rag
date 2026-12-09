@@ -1,14 +1,54 @@
-"""Search the knowledge base using query embeddings."""
+"""Search the knowledge base: dense, or dense fused with the lexical channel.
+
+How a result is RANKED and what its ``score`` MEANS are separate questions
+since 3.6.0, and answered separately:
+
+* **Rank.** Under ``retrieval_mode = "hybrid"``, a collection that carries the
+  lexical vector is searched by both channels and the two rankings are fused
+  by RRF — inside the engine for one collection, by
+  :func:`~ragtools.retrieval.fusion.reciprocal_rank_fusion` across several. A
+  collection without it (built before 3.6.0) is searched dense-only, and a
+  search may mix both kinds. Results come back in RANK order.
+* **Score.** ``score`` stays the dense cosine similarity of the hit to the
+  query, for every result, whichever channel found it. An RRF value is a
+  function of rank alone (the top hit of one channel always scores 0.5), so
+  reporting it would make the 0.3 threshold and the HIGH/MODERATE/LOW labels
+  meaningless — and external readers already treat ``score`` as a similarity.
+* **Threshold.** Applied to that cosine, on the final list, exactly as before:
+  no result below ``score_threshold`` is returned. A lexical match that is
+  semantically weaker than the threshold is therefore dropped; the lexical
+  channel can PROMOTE a hit above the threshold, never admit one below it.
+* **Confidence.** Derived from the cosine, unchanged.
+
+Consequence worth knowing: under hybrid ranking, results are not necessarily
+in descending ``score`` order.
+"""
 
 import logging
 
+import numpy as np
 from qdrant_client import QdrantClient
-from qdrant_client.models import Filter, FieldCondition, MatchValue
+from qdrant_client.models import (
+    FieldCondition,
+    Filter,
+    Fusion,
+    FusionQuery,
+    MatchValue,
+    Prefetch,
+)
 
 from ragtools.collection_router import identity_from_name
 from ragtools.config import Settings
 from ragtools.embedding.encoder import Encoder
 from ragtools.models import SearchResult
+from ragtools.retrieval.fusion import (
+    DENSE_VECTOR,
+    ENGINE_RRF_K,
+    LEXICAL_VECTOR,
+    collection_is_hybrid,
+    query_sparse,
+    reciprocal_rank_fusion,
+)
 from ragtools.retrieval.scope import resolve_scope
 
 logger = logging.getLogger("ragtools.retrieval.searcher")
@@ -24,12 +64,17 @@ def _score_to_confidence(score: float) -> str:
 
 
 def point_to_search_result(point, scope: str = "project",
-                           scope_source: str = "") -> SearchResult:
+                           scope_source: str = "",
+                           score: float | None = None) -> SearchResult:
     """Map a Qdrant point to a :class:`SearchResult` (serve-time redaction applied).
 
     Shared by the single-collection :class:`Searcher` and the multi-collection
     per-project search path, so both return the same result type regardless of
     which collection model produced the hit.
+
+    ``score`` overrides ``point.score`` — the hybrid path passes the hit's
+    dense cosine, because the engine's score for a fused hit is an RRF value
+    (see the module docstring).
 
     ``scope`` records WHICH KIND of collection answered — a project's own, or a
     framework corpus it links. The reader needs that: "your code does X" and
@@ -46,15 +91,17 @@ def point_to_search_result(point, scope: str = "project",
 
     payload = point.payload or {}
     served_text = redact_text(payload.get("text", "") or "")
+    if score is None:
+        score = point.score
     return SearchResult(
         chunk_id=str(point.id),
-        score=point.score,
+        score=score,
         text=served_text,
         raw_text=served_text,
         file_path=payload.get("file_path", ""),
         project_id=payload.get("project_id", ""),
         headings=payload.get("headings", []),
-        confidence=_score_to_confidence(point.score),
+        confidence=_score_to_confidence(score),
         line_start=payload.get("line_start", 0) or 0,
         line_end=payload.get("line_end", 0) or 0,
         language=payload.get("language", "") or "",
@@ -188,7 +235,9 @@ class Searcher:
                 the two is the defect this flag used to carry.
 
         Returns:
-            List of SearchResult objects, sorted by score descending.
+            List of SearchResult objects in RANK order. Dense-only that is
+            descending ``score``; under hybrid ranking it is the fused order,
+            and ``score`` is still each hit's cosine (module docstring).
         """
         top_k = top_k or self.settings.top_k
         # Use a None sentinel so an explicit 0.0 disables thresholding (the dev
@@ -253,31 +302,26 @@ class Searcher:
         # preference and says nothing about kind — reading it as one is what
         # told users their own project's code came from a vendored dependency.
         identities = self.collection_identities(targets)
-        scoped: list = []
-        for collection in targets:
-            try:
-                hits = self.client.query_points(
-                    collection_name=collection,
-                    query=query_vector.tolist(),
-                    query_filter=query_filter,
-                    limit=fetch_limit,
-                    score_threshold=threshold,
-                    with_payload=True,
-                ).points
-            except Exception:  # noqa: BLE001
-                # A framework corpus that has not been indexed yet must not
-                # take down search of the project's own content. A missing
-                # collection contributes nothing; it is not an error.
-                continue
-            identity = identities.get(collection) or identity_from_name(collection)
-            scoped.extend((p, identity.scope, identity.source) for p in hits)
 
-        # Merge across collections: scores are cosine similarities from one
-        # shared embedding model, so they are directly comparable. Ties keep
-        # their original order, which puts the project's own collection first
-        # (the router orders it that way deliberately).
-        if len(targets) > 1:
-            scoped.sort(key=lambda item: item[0].score, reverse=True)
+        lexical_query = query_sparse(query) if self.hybrid_enabled() else None
+        lexical = {
+            c: lexical_query is not None and collection_is_hybrid(self.client, c) is True
+            for c in targets
+        }
+        dense_query = query_vector.tolist()
+
+        if not any(lexical.values()):
+            # Dense-only: exactly the pre-3.6.0 path.
+            scoped = self._dense_only(targets, dense_query, query_filter,
+                                      fetch_limit, threshold, identities)
+        elif len(targets) == 1:
+            scoped = self._fused_in_engine(targets[0], dense_query, lexical_query,
+                                           query_filter, fetch_limit, threshold,
+                                           identities)
+        else:
+            scoped = self._fused_across(targets, lexical, dense_query, lexical_query,
+                                        query_filter, fetch_limit, threshold,
+                                        identities)
 
         if exclude_generated:
             from ragtools.source_class import GENERATED, classify_source_class
@@ -290,4 +334,150 @@ class Searcher:
 
         # One mapper, shared with the per-project path — the inline copy that
         # used to live here could (and did) drift from it field by field.
-        return [point_to_search_result(p, scope, source) for p, scope, source in scoped]
+        return [point_to_search_result(p, scope, source, score=cos)
+                for p, scope, source, cos in scoped]
+
+    def hybrid_enabled(self) -> bool:
+        """Whether this installation asked for hybrid ranking at all."""
+        mode = getattr(self.settings, "retrieval_mode", "dense") or "dense"
+        return mode.strip().lower() == "hybrid"
+
+    def lexical_collections(self, collections: list[str] | None = None) -> dict:
+        """Which of ``collections`` a search would fuse: ``{name: bool | None}``.
+
+        ``None`` is "the engine could not say" (absent collection). Reported by
+        status surfaces so it is visible which projects rank hybrid and which
+        still answer dense-only until their next rebuild.
+        """
+        targets = self.resolve_collections(collections)
+        return {c: collection_is_hybrid(self.client, c) for c in targets}
+
+    # -- the three ways a search runs ----------------------------------------
+
+    def _dense_only(self, targets, dense_query, query_filter, fetch_limit,
+                    threshold, identities) -> list:
+        scoped: list = []
+        for collection in targets:
+            try:
+                hits = self.client.query_points(
+                    collection_name=collection,
+                    query=dense_query,
+                    query_filter=query_filter,
+                    limit=fetch_limit,
+                    score_threshold=threshold,
+                    with_payload=True,
+                ).points
+            except Exception:  # noqa: BLE001
+                # A framework corpus that has not been indexed yet must not
+                # take down search of the project's own content. A missing
+                # collection contributes nothing; it is not an error.
+                continue
+            identity = identities.get(collection) or identity_from_name(collection)
+            scoped.extend((p, identity.scope, identity.source, p.score) for p in hits)
+
+        # Merge across collections: scores are cosine similarities from one
+        # shared embedding model, so they are directly comparable. Ties keep
+        # their original order, which puts the project's own collection first
+        # (the router orders it that way deliberately).
+        if len(targets) > 1:
+            scoped.sort(key=lambda item: item[3], reverse=True)
+        return scoped
+
+    def _fused_in_engine(self, collection, dense_query, lexical_query,
+                         query_filter, fetch_limit, threshold, identities) -> list:
+        """One hybrid collection: the engine fuses both channels (prefetch + RRF).
+
+        The dense prefetch carries the threshold, as the dense query always
+        has; the lexical prefetch has no cosine to threshold on. The fused hits
+        come back with their dense vector so each one's cosine can be reported
+        as its score and the threshold applied to it (module docstring).
+        """
+        try:
+            hits = self.client.query_points(
+                collection_name=collection,
+                prefetch=[
+                    Prefetch(query=dense_query, filter=query_filter,
+                             limit=fetch_limit, score_threshold=threshold),
+                    Prefetch(query=lexical_query, using=LEXICAL_VECTOR,
+                             filter=query_filter, limit=fetch_limit),
+                ],
+                query=FusionQuery(fusion=Fusion.RRF),
+                limit=2 * fetch_limit,
+                with_payload=True,
+                with_vectors=[DENSE_VECTOR],
+            ).points
+        except Exception:  # noqa: BLE001 — same rule as the dense path
+            return []
+        identity = identities.get(collection) or identity_from_name(collection)
+        out = []
+        for p in hits:
+            cos = _cosine(dense_query, p.vector)
+            if cos is not None and cos >= threshold:
+                out.append((p, identity.scope, identity.source, cos))
+        return out
+
+    def _fused_across(self, targets, lexical, dense_query, lexical_query,
+                      query_filter, fetch_limit, threshold, identities) -> list:
+        """Several collections, at least one hybrid: fuse the GLOBAL rankings.
+
+        The engine cannot fuse across collections, so the same RRF runs here
+        over two global lists: every collection's dense hits merged by cosine
+        (comparable — one model, as the dense-only merge has always relied
+        on), and the hybrid collections' lexical hits merged by BM25 score.
+        A dense-only collection simply contributes nothing to the second list,
+        so mixing collection kinds needs no special case. Fusing per-collection
+        lists instead would interleave a weak framework corpus 1:1 with the
+        project's own hits, which the cosine merge never did.
+        """
+        dense_hits: list = []
+        lexical_hits: list = []
+        for collection in targets:
+            identity = identities.get(collection) or identity_from_name(collection)
+            try:
+                for p in self.client.query_points(
+                    collection_name=collection, query=dense_query,
+                    query_filter=query_filter, limit=fetch_limit,
+                    score_threshold=threshold, with_payload=True,
+                ).points:
+                    dense_hits.append((p, identity.scope, identity.source, p.score, collection))
+                if lexical[collection]:
+                    for p in self.client.query_points(
+                        collection_name=collection, query=lexical_query,
+                        using=LEXICAL_VECTOR, query_filter=query_filter,
+                        limit=fetch_limit, with_payload=True,
+                        with_vectors=[DENSE_VECTOR],
+                    ).points:
+                        cos = _cosine(dense_query, p.vector)
+                        lexical_hits.append((p, identity.scope, identity.source, cos, collection))
+            except Exception:  # noqa: BLE001 — same rule as the dense path
+                continue
+
+        dense_hits.sort(key=lambda item: item[3], reverse=True)
+        lexical_hits.sort(key=lambda item: item[0].score, reverse=True)
+        fused = reciprocal_rank_fusion(
+            [dense_hits, lexical_hits],
+            key=lambda item: (item[4], str(item[0].id)),
+            k=ENGINE_RRF_K,
+        )
+        return [item[:4] for item in fused
+                if item[3] is not None and item[3] >= threshold]
+
+
+def _cosine(query, vector) -> float | None:
+    """Cosine of the query to a returned dense vector; ``None`` if absent.
+
+    The engine's score for a fused hit is an RRF value, so the similarity is
+    computed from the vector itself. Both sides are unit length in practice
+    (the encoder normalizes, the engine normalizes cosine collections on
+    write), but the norms are divided out anyway rather than assumed.
+    """
+    if isinstance(vector, dict):
+        vector = vector.get(DENSE_VECTOR)
+    if not vector:
+        return None
+    q = np.asarray(query, dtype=np.float64)
+    v = np.asarray(vector, dtype=np.float64)
+    denom = float(np.linalg.norm(q) * np.linalg.norm(v))
+    if denom == 0.0:
+        return None
+    return float(np.dot(q, v) / denom)

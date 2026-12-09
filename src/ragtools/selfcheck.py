@@ -377,7 +377,7 @@ def check_index_identity() -> Check:
             # contradicts the service: it reports every other field, and the
             # registry's integrity is the service's to judge while it holds the
             # registry open (see `registry_integrity`, surfaced on /health).
-            identity = current_identity(settings, Encoder(settings.embedding_model).dimension)
+            identity = current_identity(settings, Encoder(settings.embedding_model, backend=settings.encoder_backend).dimension)
             trustworthy, changed = reconcile(state, identity)
         finally:
             state.close()

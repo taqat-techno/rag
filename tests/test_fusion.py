@@ -2,7 +2,8 @@
 
 Scores from different collections are not comparable (different corpora/models),
 so cross-collection results are merged by RECIPROCAL RANK, which is invariant to
-score scale. This pins the pure fusion core the retrieval router uses.
+score scale. This pins the pure fusion core the searcher uses to merge
+several collections' rankings (3.6.0, #29).
 
 Plan: docs/planning/RAG_V3_LOCAL_DEV_IMPLEMENTATION_PLAN.md  (S10 -> G10)
 """

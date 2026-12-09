@@ -165,7 +165,7 @@ def _run_incremental(settings: Settings, ignore_rules: IgnoreRules) -> None:
         from ragtools.collection_router import build_router
 
         client = settings.get_qdrant_client()
-        encoder = Encoder(settings.embedding_model)
+        encoder = Encoder(settings.embedding_model, backend=settings.encoder_backend)
         state = IndexState(settings.state_db)
 
         # `rag watch` writes vectors, so it must resolve collections exactly the

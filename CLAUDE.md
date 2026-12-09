@@ -135,7 +135,12 @@ engine: a pinned native `qdrant.exe` that ragtools itself starts and owns on
 - **Documentation (md/README/text)** — heading-based chunking: split at `##`/`###`/`####`, fallback paragraph → sentence.
 - **Source code** (`chunking/code.py`) — code-aware: Python via stdlib `ast` (classes, methods, functions, decorators, imports, constants, docstrings); brace languages (js/ts/java/go/cs/php/css/scss) via a brace-depth scanner; SQL by statement; shell/html generic. **Whole functions/classes are kept in one chunk** — only a single unit larger than `chunk_size` is split, signature-prefixed.
 - **Config/data** (`chunking/config_files.py`) — structure-aware: JSON/package.json by top-level key, YAML by top-level key, TOML/INI by `[section]`, others by line packing.
-- **chunk_size=400 tokens, chunk_overlap=100 tokens**
+- **chunk_size=256 tokens, chunk_overlap=64 tokens — counted by the model's own
+  tokenizer** (`embedding/tokenizer.py`, `chunking/budget.py`). 256 is the
+  embedding model's window; through 3.5.x the size was 400 *estimated* tokens, so
+  the tail of every long chunk was embedded as nothing. `finalize_chunks`
+  guarantees no chunk exceeds the window, header included; a larger configured
+  size is capped at chunk time, not rejected.
 - **Prepend a context header** to chunk text before embedding — code and config
   chunks get `language file_name > symbol path` (`chunking/common.py`), Markdown
   chunks get the heading path only (`chunking/markdown.py`); **store raw text** in payload for display.
@@ -148,6 +153,28 @@ engine: a pinned native `qdrant.exe` that ragtools itself starts and owns on
 - **Confidence labels**: HIGH (>=0.7), MODERATE (0.5-0.7), LOW (<0.5)
 - **Always include confidence in formatted context** — Claude must know when retrieval is weak
 - **top_k=10** default
+- **`retrieval_mode`**: `hybrid` (default) | `dense`. Hybrid fuses the dense
+  vector with a BM25 sparse vector (named `bm25`, IDF computed by the engine,
+  term frequencies by `retrieval/fusion.py`) using reciprocal-rank fusion.
+  - **`score` is still the dense cosine** and the 0.3 threshold still applies to
+    it. Fusion changes the ORDER, not the number callers read — the HTTP
+    consumers treat `score` and `confidence` as a contract.
+  - **A collection built before 3.6.0 has no sparse vector and one cannot be
+    added in place.** Such a collection is searched dense-only, silently and
+    correctly. It becomes hybrid only when the collection is RE-CREATED, and
+    which operation does that depends on the layout: under `per_project` a
+    rebuild builds a new collection and swaps it in; under `shared` a rebuild
+    re-indexes in place and changes nothing, so the only route is the layout
+    change (`rag storage strategy per_project`). `owner.reindex_notice` is the
+    one wording of this, and `tests/test_reindex_notice.py` runs both for real.
+    Do not tell a user to "rebuild" without knowing the layout.
+  - **`dense` on a 3.6.0-chunked index is a degraded mode, not the old
+    behaviour.** Measured on real data: first-10 hit rate 80.0% against 83.3%
+    for 3.5.3. The smaller chunks need the lexical leg.
+- **`encoder_backend`**: `torch` (default) | `onnx`. Every `Encoder(...)`
+  construction passes `backend=settings.encoder_backend`; an encoder that reads
+  configuration itself builds a second `Settings()` from disk and can disagree
+  with the one the service was started with.
 
 ### Integration
 - **MCP server** for Claude CLI — 6 core tools (`search_knowledge_base`,
@@ -302,6 +329,25 @@ python scripts/eval_retrieval.py --questions tests/fixtures/eval_questions.json 
   error and returning `0` is what let a dead engine render as a confidently empty
   index beside a state DB reporting 145,906 chunks. Unknown is `None`; see also
   `relayout.POINTS_UNKNOWN`.
+- Do NOT hold `QdrantOwner._lock` across a whole indexing operation. Every
+  search takes it. `rebuild` held it from first file to last and the first real
+  3.6.0 upgrade had no search for 72 minutes, while the upgrade notice told
+  users to do exactly that. `_index_mutex` is what excludes another indexing
+  run; `_lock` is for one WRITE (a window's upsert, a file's upsert, a swap)
+  — never for chunking or encoding. Per-file was tried and was not small
+  enough: one 37,209-chunk file stopped search for ten minutes. The encoder
+  locks itself per 64-text slice and lets a waiting query go first
+  (`embedding/encoder._ModelLock`); do not wrap `encode_batch` in a lock search
+  also takes. The cost of
+  releasing it is that the world can change in between, so re-check before
+  adopting anything built outside it (`_refuse_swap_if_project_moved`).
+- Do NOT run the service on uvicorn's default Windows loop. The Proactor
+  loop closes the listening socket on ANY accept error, and one client giving
+  up during a slow moment (`WinError 64`) left 3.6.0-rc.4 alive and deaf until
+  restarted by hand — the supervisor only notices an exit. The loop is chosen
+  in `service/listener.loop_setting()`, and `ListenerWatchdog` turns "process
+  up, port refused" into a failing exit. Refused is the only proof: a busy
+  service still completes the TCP handshake, so a timeout is never a miss.
 - Do NOT discard the return value of `run_full_index`. It takes the index mutex
   non-blocking and returns `{"busy": True}` when skipped; recording that unit as
   `DONE` finalises a migration over an index the project is missing from.
@@ -320,7 +366,11 @@ python scripts/eval_retrieval.py --questions tests/fixtures/eval_questions.json 
 - Do NOT suggest Docker, containers, cloud services, hosted solutions, or a Qdrant
   server the user must install and run. The managed engine (`storage_backend =
   "managed"`), which ragtools supervises itself, is the supported server mode.
-- Do NOT add cross-encoder reranking, hybrid search, or SPLADE — these are post-MVP. (The lightweight **priority reranker** in `retrieval/rerank.py` is allowed — it only adds a small additive bonus by `chunk_type`; it does not re-embed or call a second model.)
+- Do NOT add cross-encoder reranking or SPLADE — these are post-MVP. (Hybrid
+  dense + BM25 search was on this list through 3.5.x and is the default as of
+  3.6.0; the rule was overturned by measurement, not by preference — see
+  `retrieval_mode`. It uses the engine's own sparse vectors and no second
+  model.) (The lightweight **priority reranker** in `retrieval/rerank.py` is allowed — it only adds a small additive bonus by `chunk_type`; it does not re-embed or call a second model.)
 - Do NOT open the Qdrant data directory from multiple processes — the service is the sole owner (see `docs/decisions.md` Decision 1)
 - Do NOT use React, npm, or any JS build step for the admin panel — htmx + Jinja2 only (see `docs/decisions.md` Decision 6)
 
@@ -438,8 +488,10 @@ All settings in `config.py` via Pydantic Settings. Override with env vars prefix
 | `RAG_QDRANT_PATH` | `data/qdrant` | Local Qdrant storage |
 | `RAG_COLLECTION_NAME` | `markdown_kb` | Single collection name |
 | `RAG_EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | Do not change without rebuild |
-| `RAG_CHUNK_SIZE` | `400` | Target tokens per chunk |
-| `RAG_CHUNK_OVERLAP` | `100` | Overlap tokens |
+| `RAG_CHUNK_SIZE` | `256` | Tokens per chunk, by the model's tokenizer. Values above the model window (256) are capped. |
+| `RAG_CHUNK_OVERLAP` | `64` | Overlap tokens |
+| `RAG_RETRIEVAL_MODE` | `hybrid` | `hybrid` \| `dense`. Hybrid applies only to collections that carry a sparse vector. |
+| `RAG_ENCODER_BACKEND` | `torch` | `torch` \| `onnx`. |
 | `RAG_TOP_K` | `10` | Default search results |
 | `RAG_SCORE_THRESHOLD` | `0.3` | Minimum similarity score |
 | `RAG_CONTENT_ROOT` | `.` | Root for project discovery |

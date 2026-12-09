@@ -175,6 +175,7 @@ _ISSUE_HEADLINES = {
     "scale_warn": "The index is nearing what this storage engine handles well",
     "scale_over": "The index is larger than this storage engine handles well",
     "index_stale": "Search results may be out of date",
+    "index_predates_hybrid": "This index is not using the improved search yet",
     # The state the dashboard could not express. It rendered `total_chunks` from
     # the state DB — "6,546 files · 91,516 chunks" — while every collection in
     # the live store held zero points, so the page looked healthy at the exact
@@ -356,6 +357,13 @@ def ui_dash_status():
     fresh = (s.get("freshness") or {})
     if fresh.get("level") == "stale":
         issues.append(("index_stale", fresh.get("message", "")))
+
+    # An index built before 3.6.0 answers exactly as it did before the upgrade.
+    # Nothing is broken, which is why it needs saying: a user who upgraded for
+    # better search and sees no difference has no other way to learn why.
+    notice = (s.get("retrieval") or {}).get("notice") or ""
+    if notice:
+        issues.append(("index_predates_hybrid", notice))
 
     # THE HEADLINE STATE, and it goes first because it is the one that decides
     # whether anything below is worth reading.

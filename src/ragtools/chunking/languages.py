@@ -64,6 +64,7 @@ _EXTENSION_MAP: dict[str, tuple[str, str]] = {
     ".kts": ("kotlin", CODE),
     ".scala": ("scala", CODE),
     ".swift": ("swift", CODE),
+    ".dart": ("dart", CODE),  # Dart / Flutter
     ".c": ("c", CODE),
     ".h": ("c", CODE),
     ".cpp": ("cpp", CODE),

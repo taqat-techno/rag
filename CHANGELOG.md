@@ -7,9 +7,123 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [3.6.0] — 2026-12-09
 
-_Nothing yet._
+Search ranks by meaning and by exact words together, and chunks are sized to
+what the embedding model can actually read. Measured on 245 labelled queries
+against a real 23-project index (270,078 chunks): the right file was in the
+first 10 results for 90.2% of queries, against 83.3% on 3.5.3; for exact code
+symbols, 97.6% against 87.8%.
+
+**An existing index keeps working unchanged and gets none of this until its
+collections are re-created.** The lexical half of a collection cannot be added
+in place, so collections built before 3.6.0 are searched exactly as before. The
+dashboard, `rag status` and the MCP `index_status` tool now say so, and say
+which of two things to do:
+
+- **One collection per project** (`collection_strategy = "per_project"`): run a
+  full rebuild (`rag rebuild`, or Rebuild in the admin panel). A rebuild builds
+  each project into a new collection and swaps it in. It can take an hour or
+  more on a large index, and search keeps answering from the current index
+  while it runs (see Fixed).
+- **Shared layout** (the default): a rebuild does **not** help, because it
+  re-indexes inside the one existing collection. Switch layout with
+  `rag storage strategy per_project`, which re-indexes into new collections and
+  keeps the current index until `rag storage reclaim`.
+
+### Added
+
+- **Hybrid search** (#29). New collections carry a BM25 sparse vector beside
+  the dense one, and a query is ranked by fusing both (reciprocal-rank fusion).
+  It runs in the storage engine; no second model is loaded. `score` and
+  `confidence` in every response are still the dense cosine similarity and the
+  0.3 threshold still applies to it, so callers that read those numbers see
+  the same scale: the order of results changes, not their scores.
+  `retrieval_mode = "dense"` (`RAG_RETRIEVAL_MODE`) turns fusion off.
+- **A retrieval evaluation harness** (#27), `scripts/eval_retrieval.py`. It
+  scores a labelled query set against a synthetic corpus, a copy of an
+  installation, or a running service, saves a baseline, and fails when a
+  candidate regresses against it. It refuses to open a live installation's
+  data directory or its engine ports.
+- **An ONNX embedding runtime, off by default** (#32).
+  `encoder_backend = "onnx"` (`RAG_ENCODER_BACKEND`) computes embeddings
+  without PyTorch. On the real index, queries embedded by ONNX found the same
+  files in the first 10 as PyTorch for every query group. The default stays
+  `torch`; the published installers still bundle PyTorch.
+- **Dart / Flutter source is indexed.** `.dart` files were not in the language
+  table, so a project in `code` or `general` mode silently skipped every one of
+  them (a Flutter app with 204 Dart files indexed only its 38 config and doc
+  files). They are now classified as code and chunked by the brace-language
+  extractor, with class and function names as symbols. Generated Dart
+  (`*.g.dart`, `*.freezed.dart`, `*.mocks.dart`) and the `.dart_tool/` cache are
+  ignored by default and labelled generated. Re-index a Flutter project after
+  upgrading to pick its code up.
+
+### Changed
+
+- **Chunk size is counted by the embedding model's own tokenizer, and defaults
+  to 256 tokens with 64 of overlap** (#28). It was 400 and 100 *estimated*
+  tokens, while the model reads at most 256: the end of every long chunk was
+  embedded as nothing and could not be found by meaning. No chunk now exceeds
+  the model's window, context header included. A `chunk_size` above 256 in an
+  existing config still loads and saves; it is capped when chunking. Files are
+  re-chunked at the new size as they are re-indexed, so an index is mixed until
+  a full re-index.
+- **`retrieval_mode = "dense"` on a re-indexed 3.6.0 index ranks worse than
+  3.5.3 did** (80.0% against 83.3% in the first 10 on the same queries). The
+  smaller chunks rely on the lexical half. Treat `dense` as a fallback, not as
+  the previous behaviour.
+- **A new collection starts with 2 storage segments instead of one per CPU
+  core.** The engine reserves disk per segment, so on an 8-core machine a
+  53-chunk project occupied 705 MB; a freshly created collection now occupies
+  about 241 MB. Existing collections are not changed.
+
+### Fixed
+
+- **Search keeps answering during a rebuild.** A rebuild held the service lock
+  from its first file to its last, and every search needs that lock, so search
+  returned nothing until the rebuild finished: 72 minutes on a 29-project
+  index. The lock is now taken only to write each file's vectors while a
+  replacement is built, and once for the swap. A project removed or re-pointed while its replacement is being
+  built is no longer adopted; that project is reported as failed and keeps
+  whatever it had.
+- **One very large file no longer stops search while it is indexed.** Text was
+  embedded while holding the lock search needs, in a rebuild and in ordinary
+  indexing alike, so a single file of 37,209 chunks stopped search for ten
+  minutes. Embedding now happens outside that lock, 64 chunks at a time, and a
+  waiting search goes ahead of the next 64.
+- **One dropped connection no longer leaves the service unreachable.** On
+  Windows, a client that gave up while the service was busy could make it stop
+  listening for good: the process kept running, so nothing restarted it, and
+  search stayed down until someone restarted the service by hand (seen 14
+  minutes into a rebuild of 3.6.0-rc.4). The service now uses an event loop
+  that keeps listening after a failed connection, and it checks its own port:
+  if the port refuses connections twice in a row while the process is up, the
+  service exits with a failure so the supervisor restarts it.
+- **The encoder used the settings it was given.** It re-read configuration from
+  disk when constructed, so a service started with one configuration could
+  embed with another's runtime, and an installation whose on-disk config did
+  not validate could not index at all.
+
+### Known limitations
+
+* **Something can start the service while the installer is still copying
+  files.** The installer stops every RAG Tools process and disables both
+  scheduled tasks before replacing anything, but on two installs (rc.4, rc.5)
+  the service was started about two seconds before copying finished. It then
+  runs without the file watcher (`watcher_not_running` on `/health`). What
+  started it is not yet identified. Workaround: restart the service once after
+  upgrading (`rag service stop`, then `rag service start`).
+* **`rag service stop` can take more than 6 seconds and then force-kills the
+  service.** The managed engine keeps running and the next start reattaches to
+  it; no data is lost. Seen on 3.6.0-rc.4 and rc.5.
+* **A full rebuild logs "Re-indexing one project" for every project** when it
+  replays changes captured during the rebuild. The projects are not re-indexed
+  again; the warning is misleading.
+* **A rebuild can leave a superseded collection it could not drop** ("Access
+  is denied" from the engine on Windows). It is reported as an orphan, not a
+  failure; `rag storage reap` lists it and `rag storage reap --apply` drops
+  it once it has been orphaned past the grace period.
 
 ---
 

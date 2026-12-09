@@ -6,6 +6,7 @@ Ignore rules are applied by the scanner — the indexer does NOT re-check.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -17,7 +18,10 @@ from qdrant_client.models import (
     FieldCondition,
     MatchAny,
     MatchValue,
+    Modifier,
+    OptimizersConfigDiff,
     PointStruct,
+    SparseVectorParams,
     VectorParams,
 )
 
@@ -30,6 +34,11 @@ from ragtools.indexing.scanner import (
 )
 from ragtools.indexing.state import IndexState
 from ragtools.models import Chunk
+from ragtools.retrieval.fusion import (
+    DENSE_VECTOR,
+    LEXICAL_VECTOR,
+    document_sparse,
+)
 from ragtools.transport import retry_call
 
 if TYPE_CHECKING:
@@ -61,22 +70,57 @@ def assert_collection_model_compatible(client: QdrantClient, name: str, expected
         )
 
 
+#: Segments a new collection starts with. See :func:`_create_collection`.
+COLLECTION_SEGMENTS = 2
+
+
+def _create_collection(client: QdrantClient, name: str, dim: int) -> None:
+    """Create a collection in the 3.6.0 layout: hybrid-capable.
+
+    The dense vector is the UNNAMED default vector, exactly as before 3.6.0, so
+    every reader of it keeps working. The lexical channel is an additional
+    named sparse vector whose IDF the engine computes (``Modifier.IDF``); the
+    term-frequency half is ours (:func:`ragtools.retrieval.fusion.document_sparse`).
+
+    Only NEW collections get it. Qdrant cannot add a sparse vector to an
+    existing collection (measured on 1.15.5, server and embedded:
+    ``update_collection`` answers "Not existing vector name"), so a collection
+    built before 3.6.0 stays dense-only until the next rebuild creates a fresh
+    one — nothing here ever imposes a re-index.
+
+    ``default_segment_number`` is set because the engine's default (one segment
+    per CPU core, 8 here) preallocates storage per segment per vector, and the
+    sparse vector adds its own page to each. Measured on Qdrant 1.15.5 with 60
+    points: dense-only 433 MB, hybrid 706 MB, hybrid with 2 segments 273 MB.
+    Under ``per_project`` that fixed cost is paid once per project — 23 projects
+    re-indexed at the default came to 21 GB, against 6.4 GB for the whole
+    pre-3.6.0 index. The embedded engine ignores the setting.
+    """
+    client.create_collection(
+        collection_name=name,
+        vectors_config=VectorParams(size=dim, distance=Distance.COSINE),
+        sparse_vectors_config={
+            LEXICAL_VECTOR: SparseVectorParams(modifier=Modifier.IDF),
+        },
+        optimizers_config=OptimizersConfigDiff(default_segment_number=COLLECTION_SEGMENTS),
+    )
+
+
 def ensure_collection(client: QdrantClient, name: str, dim: int) -> None:
     """Create the collection if it doesn't exist; else verify it's compatible.
 
     Uses cosine distance and the specified vector dimension. If the collection
     already exists, its stored dimension must match ``dim`` (A5 refusal on a
-    model mismatch) — it is not silently reused under the wrong model.
+    model mismatch) — it is not silently reused under the wrong model. An
+    existing collection is never altered: one without the lexical vector stays
+    dense-only (see :func:`_create_collection`).
     """
     existing = [c.name for c in client.get_collections().collections]
     if name in existing:
         assert_collection_model_compatible(client, name, dim)
         return
 
-    client.create_collection(
-        collection_name=name,
-        vectors_config=VectorParams(size=dim, distance=Distance.COSINE),
-    )
+    _create_collection(client, name, dim)
 
 
 def recreate_collection(client: QdrantClient, name: str, dim: int) -> None:
@@ -100,10 +144,7 @@ def recreate_collection(client: QdrantClient, name: str, dim: int) -> None:
             points_selector=FilterSelector(filter=Filter()),
         )
     else:
-        client.create_collection(
-            collection_name=name,
-            vectors_config=VectorParams(size=dim, distance=Distance.COSINE),
-        )
+        _create_collection(client, name, dim)
 
 
 def chunks_to_points(chunks: list[Chunk], embeddings, file_hash: str) -> list[PointStruct]:
@@ -115,13 +156,21 @@ def chunks_to_points(chunks: list[Chunk], embeddings, file_hash: str) -> list[Po
         file_hash: SHA256 hash of the source file.
 
     Returns:
-        List of PointStruct ready for upsert.
+        List of PointStruct ready for upsert. Each carries BOTH vectors — the
+        dense one under the default name and the lexical one under
+        :data:`~ragtools.retrieval.fusion.LEXICAL_VECTOR` — built from the
+        same enriched text the dense vector encodes. :func:`upsert_points`
+        drops the lexical one for a collection that has no slot for it, so
+        callers never need to know which kind of collection they write to.
     """
     points = []
     for chunk, embedding in zip(chunks, embeddings):
         point = PointStruct(
             id=chunk.chunk_id,
-            vector=embedding.tolist(),
+            vector={
+                DENSE_VECTOR: embedding.tolist(),
+                LEXICAL_VECTOR: document_sparse(chunk.text),
+            },
             payload={
                 "project_id": chunk.project_id,
                 "file_path": chunk.file_path,
@@ -176,7 +225,15 @@ _POINT_OVERHEAD_BYTES = 512
 def _point_bytes(point) -> int:
     """Estimated wire size of one point. See :data:`_UPSERT_BATCH_BYTES`."""
     vector = getattr(point, "vector", None)
-    dims = len(vector) if isinstance(vector, (list, tuple)) else 0
+    dims = 0
+    if isinstance(vector, dict):
+        dense = vector.get(DENSE_VECTOR)
+        dims = len(dense) if isinstance(dense, (list, tuple)) else 0
+        sparse = vector.get(LEXICAL_VECTOR)
+        # An index and a value per term: about one dimension's worth of JSON.
+        dims += len(getattr(sparse, "indices", None) or ())
+    elif isinstance(vector, (list, tuple)):
+        dims = len(vector)
     payload = getattr(point, "payload", None) or {}
     text = payload.get("text") or ""
     return dims * _VECTOR_JSON_BYTES_PER_DIM + len(text) + _POINT_OVERHEAD_BYTES
@@ -231,6 +288,11 @@ def upsert_points(
     Returns: total number of points upserted.
     """
     extra = {} if sleep is None else {"sleep": sleep}
+    # Only points built by ``chunks_to_points`` carry a lexical vector; a
+    # caller passing dense-only points needs no layout check (and no round trip).
+    carries_lexical = any(isinstance(p.vector, dict) for p in points)
+    if carries_lexical and not _accepts_lexical(client, collection_name, extra):
+        points = [_dense_only(p) for p in points]
     total = 0
     for batch in _upsert_batches(points, batch_size, max_bytes):
         retry_call(
@@ -240,6 +302,30 @@ def upsert_points(
         )
         total += len(batch)
     return total
+
+
+def _accepts_lexical(client: QdrantClient, collection_name: str, extra: dict) -> bool:
+    """Does the target collection have a slot for the lexical vector?
+
+    Asked of the engine once per call, with the same retry as the upsert: a
+    transient failure here must not decide the answer. Guessing "no" would
+    write points without their lexical vector into a hybrid collection —
+    silently, and they would never match a lexical query.
+    """
+    params = retry_call(
+        lambda: client.get_collection(collection_name).config.params,
+        describe=f"read the vector layout of {collection_name!r}",
+        **extra,
+    )
+    return LEXICAL_VECTOR in (getattr(params, "sparse_vectors", None) or {})
+
+
+def _dense_only(point: PointStruct) -> PointStruct:
+    """The point as a pre-3.6.0 collection stores it: the dense vector alone."""
+    vector = point.vector
+    if isinstance(vector, dict):
+        return PointStruct(id=point.id, vector=vector[DENSE_VECTOR], payload=point.payload)
+    return point
 
 
 def delete_file_points(
@@ -329,11 +415,20 @@ def index_file(
     project_id: str,
     file_path: Path,
     relative_path: str,
-    chunk_size: int = 400,
-    chunk_overlap: int = 100,
+    chunk_size: int | None = None,
+    chunk_overlap: int | None = None,
     secret_allowlist: tuple[str, ...] = (),
+    window_stats: dict | None = None,
+    write_lock=None,
 ) -> int:
     """Index a single file: chunk -> embed -> upsert.
+
+    ``chunk_size`` / ``chunk_overlap`` are real tokens of the embedding model;
+    ``None`` means the model window and the default overlap (``chunking/budget``).
+    ``window_stats``, when given, accumulates ``chunks_over_window`` and
+    ``truncated_tokens`` for the chunks actually embedded — what the encoder
+    would silently drop. Both must stay 0; the run reports them rather than
+    assuming it.
 
     Secret-bearing files are skipped here too (defense in depth — the scanner
     already excludes them at discovery), so their contents never reach Qdrant.
@@ -362,12 +457,28 @@ def index_file(
     # shared with the service (owner) index path so neither can be bypassed.
     apply_source_class_and_redaction(chunks, relative_path)
 
+    if window_stats is not None:
+        from ragtools.chunking.budget import window_report
+
+        # recount=True: redaction above may have changed the text since the
+        # chunker counted it, and this must describe what is embedded.
+        report = window_report(chunks, recount=True)
+        window_stats["chunks_over_window"] = (
+            window_stats.get("chunks_over_window", 0) + report.over_window)
+        window_stats["truncated_tokens"] = (
+            window_stats.get("truncated_tokens", 0) + report.truncated_tokens)
+
     # Encode the enriched text (with heading prefix) for embedding
     texts = [chunk.text for chunk in chunks]
     embeddings = encoder.encode_batch(texts)
 
     points = chunks_to_points(chunks, embeddings, file_hash)
-    upsert_points(client, collection_name, points)
+    # Only the write is serialised with the caller's other users of `client`.
+    # Chunking and encoding above need nothing shared but the encoder, which
+    # locks itself per slice; holding `write_lock` across them is what stopped
+    # search for ten minutes while one 37,209-chunk file was encoded.
+    with write_lock if write_lock is not None else contextlib.nullcontext():
+        upsert_points(client, collection_name, points)
 
     return len(chunks)
 
@@ -398,7 +509,7 @@ def run_full_index(
     if client is None:
         client = settings.get_qdrant_client()
     if encoder is None:
-        encoder = Encoder(settings.embedding_model)
+        encoder = Encoder(settings.embedding_model, backend=settings.encoder_backend)
 
     router, _registry, _frameworks = build_router(settings)
     try:
@@ -421,6 +532,8 @@ def run_full_index(
         stats = {
             "files_indexed": 0,
             "chunks_indexed": 0,
+            "chunks_over_window": 0,
+            "truncated_tokens": 0,
             "projects": set(),
         }
 
@@ -438,6 +551,7 @@ def run_full_index(
                 chunk_size=settings.chunk_size,
                 chunk_overlap=settings.chunk_overlap,
                 secret_allowlist=tuple(settings.secret_allowlist),
+                window_stats=stats,
             )
             stats["files_indexed"] += 1
             stats["chunks_indexed"] += count
@@ -490,7 +604,7 @@ def run_incremental_index(
     from ragtools.collection_router import build_router
 
     client = settings.get_qdrant_client()
-    encoder = Encoder(settings.embedding_model)
+    encoder = Encoder(settings.embedding_model, backend=settings.encoder_backend)
     state = IndexState(settings.state_db)
 
     # The CLI writes vectors too, so it resolves collections exactly the way the
@@ -528,6 +642,8 @@ def run_incremental_index(
         "skipped": 0,
         "deleted": 0,
         "chunks_indexed": 0,
+        "chunks_over_window": 0,
+        "truncated_tokens": 0,
         "projects": set(),
     }
 
@@ -575,6 +691,7 @@ def run_incremental_index(
             chunk_size=settings.chunk_size,
             chunk_overlap=settings.chunk_overlap,
             secret_allowlist=tuple(settings.secret_allowlist),
+            window_stats=stats,
         )
 
         state.update(

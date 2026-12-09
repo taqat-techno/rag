@@ -237,7 +237,7 @@ def search(
             from ragtools.retrieval.searcher import Searcher
 
             client = settings.get_qdrant_client()
-            encoder = Encoder(settings.embedding_model)
+            encoder = Encoder(settings.embedding_model, backend=settings.encoder_backend)
             # Routed, exactly as the service routes. An unrouted offline search
             # under per_project reads the legacy collection name, which names
             # nothing — so `rag search` reported "no results" for the same
@@ -293,6 +293,10 @@ def status():
             table.add_row("Projects", ", ".join(data.get("projects", [])) or "none")
             table.add_row("Last indexed", data.get("last_indexed") or "never")
             console.print(table)
+            _notice = (data.get("retrieval") or {}).get("notice") or ""
+            if _notice:
+                console.print(f"[yellow]Note:[/yellow] {_notice}", markup=True,
+                              highlight=False)
         except Exception as e:
             console.print(f"[red]Status check via service failed:[/red] {e}")
             raise typer.Exit(1)
@@ -857,14 +861,33 @@ def usage(days: int = typer.Option(7, "--days", "-d", help="How many days back")
 #: packaged upgrade leg failed on 2026-12-06 (transformers' `kernels` dependency
 #: shipped without its data file). Importing them is cheap and touches no data.
 SMOKE_IMPORTS = (
-    "sentence_transformers",
-    "transformers.modeling_utils",
     "qdrant_client",
     "uvicorn",
+    "tokenizers",
+    "ragtools.embedding.tokenizer",
     "ragtools.embedding.encoder",
     "ragtools.service.app",
     "ragtools.integration.mcp_server",
 )
+
+#: What the configured encoder runtime needs on top of SMOKE_IMPORTS. A bundle
+#: built for one runtime does not ship the other's packages, so the check asks
+#: for the runtime this installation will actually load — and only that one.
+SMOKE_RUNTIME_IMPORTS = {
+    "torch": ("sentence_transformers", "transformers.modeling_utils"),
+    "onnx": ("onnxruntime", "ragtools.embedding.onnx_encoder"),
+}
+
+
+def smoke_import_names(backend: str | None = None) -> tuple[str, ...]:
+    """Modules `rag smoke-imports` must be able to import for ``backend``.
+
+    ``None`` means the configured ``encoder_backend`` (env > config > default).
+    An unknown runtime raises; it is never mapped to a default.
+    """
+    from ragtools.embedding.encoder import resolve_encoder_backend
+
+    return SMOKE_RUNTIME_IMPORTS[resolve_encoder_backend(backend)] + SMOKE_IMPORTS
 
 
 @app.command(name="smoke-imports", hidden=True)
@@ -878,14 +901,15 @@ def smoke_imports():
     import importlib
     import traceback
 
-    for name in SMOKE_IMPORTS:
+    names = smoke_import_names()
+    for name in names:
         try:
             importlib.import_module(name)
         except BaseException:  # noqa: BLE001 — report it, whatever it is
             console.print(f"[red]FAILED[/red] import {name}")
             console.print(traceback.format_exc())
             raise typer.Exit(1)
-    console.print(f"imports ok ({len(SMOKE_IMPORTS)} modules)")
+    console.print(f"imports ok ({len(names)} modules)")
 
 
 @app.command()

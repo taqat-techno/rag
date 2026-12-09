@@ -48,6 +48,21 @@ class ModelMetadata:
     collection built under one runtime must therefore refuse to be searched
     under the other until it is re-indexed. ``backend`` remains informational
     (the same runtime via a different wrapper library is still compatible).
+
+    Re-measured for 3.6.0 (``scripts/onnx_parity.py``, 2,085 real chunks and
+    200 queries): the 0.9087 was the ``fastembed`` wrapper's PIPELINE, not ONNX
+    Runtime — it truncated at its own length rather than the model's 256
+    tokens. With the pipeline replicated (``embedding/onnx_encoder.py``) the two
+    runtimes agree to mean cosine 0.99999999999966, min 0.9999999999991, and
+    every query's top 10 is identical, including an ONNX query against
+    torch-built vectors. This gate still refuses a cross-runtime open: relaxing
+    it is a decision recorded with those numbers, not a side effect of them.
+
+    Where it is enforced today: :func:`assert_model_compatible` is called only
+    by ``reindex.check_migration_model``, which has no caller, and the identity
+    the live open path checks (``index_identity.IndexIdentity``) records model
+    and dimension but not runtime. So switching ``encoder_backend`` is not
+    refused anywhere at present — it is simply not yet a setting anyone flips.
     """
 
     model_name: str

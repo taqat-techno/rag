@@ -224,6 +224,51 @@ AVAILABILITY_STALE = "stale_searchable"
 AVAILABILITY_STORAGE_DOWN = "storage_unavailable"
 
 
+def reindex_notice(mode: str, pending: list, total: int, *,
+                   per_project: bool = True) -> str:
+    """The sentence shown to a user whose index predates hybrid search.
+
+    Empty when there is nothing to say: fusion is off (``dense`` was chosen, so
+    dense-only is the answer that was asked for), or every collection already
+    carries the lexical vector. One wording, used by the dashboard, ``rag
+    status`` and the MCP ``index_status`` tool, so the three cannot drift.
+
+    THE REMEDY DEPENDS ON THE LAYOUT, and the first draft of this sentence
+    told every user to rebuild. Under ``per_project`` a rebuild indexes each
+    project into a NEW collection and swaps it in, so it gains the lexical
+    vector. Under ``shared`` a rebuild re-indexes inside the one collection that
+    already exists (:meth:`QdrantOwner._rebuild_project_in_place`) and the
+    collection stays exactly as it was created — the instruction would have
+    cost the user an hour and changed nothing. The only supported operation
+    that creates new collections for a shared install is the layout change.
+    ``tests/test_reindex_notice.py`` runs both remedies for real.
+    """
+    if mode != "hybrid" or not pending:
+        return ""
+    scope = ("The index" if total <= 1 else
+             f"{len(pending)} of {total} collections")
+    verb = "was" if total <= 1 or len(pending) == 1 else "were"
+    what = (f"{scope} {verb} built before 3.6.0 and cannot use the new search "
+            f"ranking (meaning plus exact words). Search still works as it did "
+            f"before the upgrade. ")
+    if per_project:
+        # "Search keeps answering" is a claim with a history. It was first
+        # made here by inference — each project is built in a NEW collection —
+        # and it was false: `rebuild` held the owner lock for its whole run,
+        # so the first real upgrade had no search for 72 minutes. The rebuild
+        # now takes the lock per file, and
+        # `tests/test_rebuild_keeps_search.py` is what makes the sentence true.
+        return what + ("Run a full rebuild to enable it: `rag rebuild`, or "
+                       "Rebuild in the admin panel. It can take an hour or "
+                       "more on a large index; search keeps answering from "
+                       "the current index while it runs.")
+    return what + ("A rebuild does not change this for the shared layout. To "
+                   "enable it, switch to one collection per project: `rag "
+                   "storage strategy per_project`. That re-indexes every "
+                   "project and keeps the current index until `rag storage "
+                   "reclaim`.")
+
+
 def _availability(live_points: int | None, summary: dict, migration: dict | None,
                   freshness_level: str = "") -> str:
     """One word for "can this index answer a question right now?".
@@ -321,7 +366,7 @@ class QdrantOwner:
         self._eligibility_cache: tuple[float, dict] | None = None
         self._settings = settings
         self._client = client or settings.get_qdrant_client()
-        self._encoder = Encoder(settings.embedding_model)
+        self._encoder = Encoder(settings.embedding_model, backend=settings.encoder_backend)
 
         # Global ignore rules (per-project merging happens at scan time)
         self._ignore_rules = IgnoreRules(
@@ -540,18 +585,20 @@ class QdrantOwner:
         if not prepared:
             return
 
+        all_chunks = []
+        chunk_map = []          # (start, count, pid, rel_path, hash)
+        for pid, relative_path, file_hash, chunks in prepared:
+            chunk_map.append((len(all_chunks), len(chunks), pid,
+                              relative_path, file_hash))
+            all_chunks.extend(chunks)
+
+        # Encoded BEFORE the lock, never under it: this is the slow part of a
+        # window and search takes the same lock. The encoder locks itself.
+        embeddings = self._encoder.encode_batch([c.text for c in all_chunks])
+
         with self._lock:
             state = IndexState(self._settings.state_db)
             try:
-                all_chunks = []
-                chunk_map = []          # (start, count, pid, rel_path, hash)
-                for pid, relative_path, file_hash, chunks in prepared:
-                    chunk_map.append((len(all_chunks), len(chunks), pid,
-                                      relative_path, file_hash))
-                    all_chunks.extend(chunks)
-
-                embeddings = self._encoder.encode_batch([c.text for c in all_chunks])
-
                 by_collection: dict[str, list] = {}
                 stale: dict[str, list[str]] = {}
                 for start, count, pid, relative_path, file_hash in chunk_map:
@@ -819,13 +866,14 @@ class QdrantOwner:
                     prepared.append((rel, chunks))
             if not prepared:
                 return
+            all_chunks = []
+            spans = []
+            for rel, chunks in prepared:
+                spans.append((len(all_chunks), len(chunks), rel))
+                all_chunks.extend(chunks)
+            # Encoded outside the lock, as in `_flush_window`.
+            embeddings = self._encoder.encode_batch([c.text for c in all_chunks])
             with self._lock:
-                all_chunks = []
-                spans = []
-                for rel, chunks in prepared:
-                    spans.append((len(all_chunks), len(chunks), rel))
-                    all_chunks.extend(chunks)
-                embeddings = self._encoder.encode_batch([c.text for c in all_chunks])
                 points = []
                 for start, count, rel in spans:
                     points.extend(chunks_to_points(
@@ -2074,8 +2122,21 @@ class QdrantOwner:
                 raise destructive.OperationRefused(
                     "an indexing run is in progress; rebuild would drop the "
                     "collections it is writing into", code="index_busy")
-            with self._lock:
-                return self._rebuild_locked()
+            # NOT `with self._lock:` around the whole run. That was the 72
+            # minutes without search on the first real 3.6.0 upgrade: every
+            # search takes `self._lock`, and this held it from the first file
+            # to the last. `_index_mutex`, held above, is what keeps another
+            # indexing run out — the incident the paragraph above describes.
+            # The lock is now taken where a write happens: per file while a
+            # replacement is being filled, and once, briefly, for the swap.
+            # COARSER than `run_full_index`, which chunks outside the lock and
+            # holds it only to embed and write: `index_file` is one call, so a
+            # file is chunked, embedded and written under one acquisition and a
+            # very large file delays a search by that whole file. Bounded by
+            # one file rather than by the run, which is the difference that
+            # mattered; splitting `index_file` is the next step if it is not
+            # enough.
+            return self._rebuild_locked()
 
     def _rebuild_locked(self) -> dict:
         """Rebuild every enabled project — one at a time, replacement first.
@@ -2117,7 +2178,10 @@ class QdrantOwner:
         # PRECONDITION BEFORE ANY MUTATION — including before the backup, which
         # used to be the first thing that happened. A rebuild that cannot write
         # must not start by taking a backup and dropping collections.
-        ok, detail = self.storage_reachable()
+        # Under the lock: the probe talks to the client, which the embedded
+        # engine shares with search and which the whole-run lock used to cover.
+        with self._lock:
+            ok, detail = self.storage_reachable()
         if not ok:
             raise destructive.OperationRefused(
                 f"the vector store is not reachable ({detail}); refusing to drop "
@@ -2206,8 +2270,9 @@ class QdrantOwner:
         stats["failed_projects"] = failed
         stats["status"] = "completed_with_failures" if failed else "completed"
 
-        self._invalidate_map_cache()
-        self._stamp_index_identity()
+        with self._lock:
+            self._invalidate_map_cache()
+            self._stamp_index_identity()
 
         if failed:
             # NOT in a `finally`, and NOT cleared. A hard kill left the marker
@@ -2279,36 +2344,53 @@ class QdrantOwner:
 
         staging = self._staging_collection(record)
         previous = record.collection_name
-        ensure_collection(self._client, staging, self._encoder.dimension)
-        self._ensured_collections.add(staging)
+        with self._lock:
+            ensure_collection(self._client, staging, self._encoder.dimension)
+            self._ensured_collections.add(staging)
 
         swapped = False
         try:
+            # The long part. `_index_into` takes the lock per file, so a search
+            # of the collection this project is STILL serving runs in between.
             rows, files_indexed, chunks_indexed = self._index_into(project_id, staging)
-            self._verify_rebuilt(project_id, self._count_points(staging),
-                                 staging, chunks_indexed)
-            empty_reason = (self._explain_empty(project_id)
-                            if chunks_indexed == 0 else "")
 
-            # THE SWAP. One UPDATE, after verification — and nothing before this
-            # line touched what the project was serving.
-            self._registry.set_active_collection(
-                record.uuid, staging, generation=int(record.generation) + 1)
-            swapped = True
+            # ONE critical section from verification to the drop. A search
+            # resolves its collection and queries it under this same lock, so it
+            # sees the project either entirely before the swap or entirely after
+            # — never a registry that names a collection already deleted.
+            with self._lock:
+                self._verify_rebuilt(project_id, self._count_points(staging),
+                                     staging, chunks_indexed)
+                empty_reason = (self._explain_empty(project_id)
+                                if chunks_indexed == 0 else "")
 
-            self._replace_state_rows(project_id, rows)
+                # The lock was free while the replacement was being filled, so
+                # the project may have been removed or re-pointed meanwhile —
+                # which a rebuild that held the lock throughout could not see
+                # happen. Adopting the replacement then would bring a deleted
+                # project's index back, or overwrite a newer mapping.
+                self._refuse_swap_if_project_moved(project_id, record)
 
-            # Only now. A collection we could not drop is an orphan to reclaim
-            # (`rag storage reclaim`), not a reason to fail a rebuild that worked.
-            if previous != staging:
-                try:
-                    self._client.delete_collection(previous)
-                    self._ensured_collections.discard(previous)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "Rebuild: could not drop the superseded collection %s "
-                        "(%s); it is an orphan to reclaim, not a failure",
-                        previous, exc)
+                # THE SWAP. One UPDATE, after verification — and nothing before
+                # this line touched what the project was serving.
+                self._registry.set_active_collection(
+                    record.uuid, staging, generation=int(record.generation) + 1)
+                swapped = True
+
+                self._replace_state_rows(project_id, rows)
+
+                # Only now. A collection we could not drop is an orphan to
+                # reclaim (`rag storage reclaim`), not a reason to fail a
+                # rebuild that worked.
+                if previous != staging:
+                    try:
+                        self._client.delete_collection(previous)
+                        self._ensured_collections.discard(previous)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Rebuild: could not drop the superseded collection %s "
+                            "(%s); it is an orphan to reclaim, not a failure",
+                            previous, exc)
             return {"files_indexed": files_indexed,
                     "chunks_indexed": chunks_indexed,
                     "empty_reason": empty_reason}
@@ -2317,12 +2399,32 @@ class QdrantOwner:
             # after the swap `staging` IS the live collection, and deleting it
             # would be the exact data loss this method exists to prevent.
             if not swapped:
-                try:
-                    self._client.delete_collection(staging)
-                except Exception:  # noqa: BLE001
-                    pass
-                self._ensured_collections.discard(staging)
+                with self._lock:
+                    try:
+                        self._client.delete_collection(staging)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self._ensured_collections.discard(staging)
             raise
+
+    def _refuse_swap_if_project_moved(self, project_id: str, record) -> None:
+        """Raise unless ``project_id`` is still what the rebuild started from.
+
+        Caller holds ``self._lock``. ``record`` is the registry row read before
+        the replacement was built.
+        """
+        if project_id not in {p.id for p in (self._settings.projects or [])}:
+            raise RuntimeError(
+                f"project {project_id!r} was removed while it was being "
+                f"rebuilt; its replacement is discarded")
+        current = self._registry.get(project_id)
+        if (current is None or current.uuid != record.uuid
+                or current.collection_name != record.collection_name
+                or int(current.generation) != int(record.generation)):
+            raise RuntimeError(
+                f"project {project_id!r} changed while it was being rebuilt "
+                f"(its collection mapping is no longer the one the rebuild "
+                f"started from); its replacement is discarded")
 
     def _rebuild_project_in_place(self, project_id: str) -> dict:
         """Shared layout: rebuild one project inside the one shared collection.
@@ -2361,11 +2463,14 @@ class QdrantOwner:
         emptied = self._stream_index(_work(), total, _tick, stats, "files_indexed")
         self._drop_stale_vectors(emptied, stats, "deleted")
 
-        self._verify_rebuilt(project_id,
-                             self._count_project_points(collection, project_id),
-                             collection, stats["chunks_indexed"])
-        empty_reason = (self._explain_empty(project_id)
-                        if stats["chunks_indexed"] == 0 else "")
+        # The client is shared with search; a rebuild no longer holds the lock
+        # for its whole run, so each read of the store takes it for itself.
+        with self._lock:
+            self._verify_rebuilt(project_id,
+                                 self._count_project_points(collection, project_id),
+                                 collection, stats["chunks_indexed"])
+            empty_reason = (self._explain_empty(project_id)
+                            if stats["chunks_indexed"] == 0 else "")
         return {"files_indexed": stats["files_indexed"],
                 "chunks_indexed": stats["chunks_indexed"],
                 "deleted": stats["deleted"], "empty_reason": empty_reason}
@@ -2388,7 +2493,14 @@ class QdrantOwner:
             # is also where the run notices storage has gone away.
             self._beat(n, total, "rebuild")
             relative_path = self._resolve_relative_path(pid, file_path)
+            # Hashed OUTSIDE the lock: it is a file read, it needs nothing
+            # shared, and it is the gap a waiting search gets in through.
             file_hash = IndexState.hash_file(file_path)
+            # The lock covers this file's WRITE only (`write_lock`). Chunking
+            # and encoding run outside it: the encoder serialises itself per
+            # slice and lets a waiting query go first. Holding the lock for the
+            # whole file stopped search for ten minutes on one 37,209-chunk
+            # file — per-file was not a small enough unit.
             count = index_file(
                 client=self._client,
                 encoder=self._encoder,
@@ -2398,6 +2510,7 @@ class QdrantOwner:
                 relative_path=relative_path,
                 chunk_size=self._settings.chunk_size,
                 chunk_overlap=self._settings.chunk_overlap,
+                write_lock=self._lock,
             )
             rows.append((relative_path, pid, file_hash, count))
             chunks_indexed += count
@@ -2550,6 +2663,8 @@ class QdrantOwner:
         Each entry carries ``reachable`` so a single broken collection is
         visible instead of merely subtracting from the total.
         """
+        from ragtools.retrieval.fusion import collection_is_hybrid
+
         per: list[dict] = []
         total = 0
         unknown = False
@@ -2559,8 +2674,61 @@ class QdrantOwner:
                 unknown = True
             else:
                 total += count
-            per.append({**entry, "points": count, "reachable": count is not None})
+            per.append({
+                **entry, "points": count, "reachable": count is not None,
+                # Does this collection carry the lexical vector (3.6.0)? One
+                # built earlier answers dense-only until its next rebuild, and
+                # that must be visible rather than inferred. ``None`` when the
+                # collection could not be read — unknown, not "no".
+                "lexical": (collection_is_hybrid(self._client, entry["name"])
+                            if count is not None else None),
+            })
         return (None if unknown else total), per
+
+    def _retrieval_status(self, collections: list[dict]) -> dict:
+        """How queries are ranked, per the config AND per what the store holds.
+
+        ``mode`` is what was asked for; the counts say how much of the index
+        can honour it. ``hybrid`` mode over collections that all lack the
+        lexical vector ranks exactly like ``dense`` — said here, not left to
+        be discovered from the results.
+        """
+        mode = (getattr(self._settings, "retrieval_mode", "dense") or "dense").strip().lower()
+        flags = [c.get("lexical") for c in collections]
+        # WHICH ones, not only how many. An install upgraded to 3.6.0 keeps
+        # every collection it had, none of them can gain the lexical vector in
+        # place, and until this was added the only trace of that was a count
+        # in a JSON payload: the user upgraded for better search, got the
+        # search they already had, and nothing anywhere said why.
+        #
+        # NOT every dense-only collection is the user's problem. The registry
+        # keeps a row, and the store an empty collection, for a project that
+        # was removed from the config; a rebuild walks the ENABLED projects and
+        # never touches it. Counting it left the first really-upgraded install
+        # showing "2 of 31 collections... run a full rebuild" immediately after
+        # a 72-minute rebuild that had converted everything searchable — an
+        # instruction that could be followed forever without clearing it.
+        configured = {p.id for p in (self._settings.projects or [])}
+
+        def _matters(c: dict) -> bool:
+            if c.get("kind") != "project":
+                return True          # the shared collection, a framework corpus
+            return bool(c.get("points")) or c.get("project") in configured
+
+        pending = [c.get("project") or c.get("name") or "?"
+                   for c in collections
+                   if c.get("lexical") is False and _matters(c)]
+        return {
+            "mode": mode,
+            "hybrid_collections": sum(1 for f in flags if f is True),
+            "dense_only_collections": sum(1 for f in flags if f is False),
+            "unknown_collections": sum(1 for f in flags if f is None),
+            "reindex_needed": mode == "hybrid" and bool(pending),
+            "reindex_pending": pending if mode == "hybrid" else [],
+            "notice": reindex_notice(mode, pending,
+                                     sum(1 for c in collections if _matters(c)),
+                                     per_project=self._router.is_per_project),
+        }
 
     def _existing_collections(self) -> set | None:
         """Collection names the store currently holds, or ``None`` if unasked.
@@ -2703,6 +2871,7 @@ class QdrantOwner:
             "collection_name": self._router.display_name(),
             "collection_strategy": self._router.strategy,
             "collections": collections,
+            "retrieval": self._retrieval_status(collections),
             "storage": self.storage_info(),
             # The scale ceiling is a property of the ENGINE, not of the data:
             # on a real server there is no brute-force limit to warn about.

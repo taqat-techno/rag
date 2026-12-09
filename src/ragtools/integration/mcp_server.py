@@ -293,7 +293,7 @@ def _enter_direct_mode() -> None:
         from pathlib import Path
         from ragtools.embedding.encoder import Encoder
 
-        _encoder = Encoder(_settings.embedding_model)
+        _encoder = Encoder(_settings.embedding_model, backend=_settings.encoder_backend)
 
         qdrant_path = Path(_settings.qdrant_path)
         if not qdrant_path.exists():
@@ -1713,6 +1713,11 @@ def _proxy_index_status() -> str:
         if r.status_code == 200:
             data = r.json()
             projects = data.get("projects", []) or []
+            # An agent that knows the index predates hybrid search can say why
+            # an exact-symbol query ranked poorly, instead of concluding the
+            # symbol is absent.
+            notice = (data.get("retrieval") or {}).get("notice") or ""
+            tail = f"\n  Note: {notice}" if notice else ""
             return (
                 f"[RAG STATUS] Knowledge base is ready (proxy mode).\n"
                 f"  Collection: {data.get('collection_name', 'unknown')}\n"
@@ -1723,6 +1728,7 @@ def _proxy_index_status() -> str:
                 f"  Embedding model: {_settings.embedding_model}\n"
                 f"  Score threshold: {_settings.score_threshold}\n"
                 f"  Mode: proxy (forwarding to service)"
+                f"{tail}"
             )
         return f"[RAG ERROR] Service returned {r.status_code}: {r.text}"
     except Exception as e:

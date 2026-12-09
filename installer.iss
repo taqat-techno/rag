@@ -17,7 +17,7 @@
 ; nothing, and the release published WITHOUT its installer while every step
 ; reported success.
 #ifndef MyAppVersion
-  #define MyAppVersion "3.5.4"
+  #define MyAppVersion "3.6.0"
 #endif
 #define MyAppPublisher "TaqaTechno"
 #define MyAppURL "https://github.com/taqat-techno/rag"
@@ -108,6 +108,20 @@ Type: filesandordirs; Name: "{app}\_internal"
 ; upgrade from a much older install is not shadowed by the same mechanism.
 Type: filesandordirs; Name: "{app}\*.dist-info"
 Type: filesandordirs; Name: "{app}\*.egg-info"
+; The previous bundle's MODEL CACHE, by name. Every release ships `{app}\model_cache`
+; fresh from `dist\rag\model_cache`, but nothing ever removed the old one, so an
+; upgraded 3.5.3 install held the weights of two model revisions: four 86 MB
+; copies at the root, beside three more in `_internal\model_cache` (which the
+; `_internal` sweep above already takes). Only entries a previous installer
+; copied there are named: the Hugging Face repository directory of the shipped
+; model, and the hub's own `blobs`, `.locks` and `CACHEDIR.TAG`. Anything else in
+; `{app}\model_cache` (a model someone configured and downloaded at runtime) is
+; not provably ours and stays. `BackupInstallation` copies the cache first, so a
+; rollback restores the previous version WITH the model it loads.
+Type: filesandordirs; Name: "{app}\model_cache\models--sentence-transformers--all-MiniLM-L6-v2"
+Type: filesandordirs; Name: "{app}\model_cache\blobs"
+Type: filesandordirs; Name: "{app}\model_cache\.locks"
+Type: files; Name: "{app}\model_cache\CACHEDIR.TAG"
 
 [Files]
 ; The quiescence protocol, extracted to {tmp} and run from PrepareToInstall —
@@ -511,6 +525,22 @@ begin
     end;
   end;
 
+  // The model cache, because `[InstallDelete]` now removes the shipped one: a
+  // previous version restored without it would have no model to load offline.
+  if DirExists(AddBackslash(Source) + 'model_cache') then
+  begin
+    Exec(ExpandConstant('{sys}\robocopy.exe'),
+         '"' + AddBackslash(Source) + 'model_cache" "'
+             + AddBackslash(RollbackDir) + 'model_cache" /E' + Flags,
+         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Log('Rollback: copied model_cache -> ' + IntToStr(ResultCode));
+    if ResultCode >= 8 then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+
   Exec(ExpandConstant('{sys}\robocopy.exe'),
        '"' + Source + '" "' + RollbackDir + '" rag.exe ragw.exe' + Flags,
        '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
@@ -526,7 +556,9 @@ begin
   // it is a second way to lose the installation.
   Result := FileExists(AddBackslash(RollbackDir) + 'rag.exe')
         and (DirExists(AddBackslash(RollbackDir) + '_internal')
-             or not DirExists(AddBackslash(Source) + '_internal'));
+             or not DirExists(AddBackslash(Source) + '_internal'))
+        and (DirExists(AddBackslash(RollbackDir) + 'model_cache')
+             or not DirExists(AddBackslash(Source) + 'model_cache'));
   if not Result then
     Log('Rollback: the copy at ' + RollbackDir + ' is incomplete');
 end;
@@ -556,6 +588,16 @@ begin
              + AddBackslash(Target) + '_internal" /E' + Flags,
          '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Log('Rollback: restored _internal -> ' + IntToStr(ResultCode));
+  end;
+
+  if DirExists(AddBackslash(RollbackDir) + 'model_cache') then
+  begin
+    DelTree(AddBackslash(Target) + 'model_cache', True, True, True);
+    Exec(ExpandConstant('{sys}\robocopy.exe'),
+         '"' + AddBackslash(RollbackDir) + 'model_cache" "'
+             + AddBackslash(Target) + 'model_cache" /E' + Flags,
+         '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Log('Rollback: restored model_cache -> ' + IntToStr(ResultCode));
   end;
 
   Exec(ExpandConstant('{sys}\robocopy.exe'),
