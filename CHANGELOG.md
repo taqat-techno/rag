@@ -7,9 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
-
-Planned for 3.6.0.
+## [3.6.0] — 2026-12-09
 
 Search ranks by meaning and by exact words together, and chunks are sized to
 what the embedding model can actually read. Measured on 245 labelled queries
@@ -106,6 +104,26 @@ which of two things to do:
   disk when constructed, so a service started with one configuration could
   embed with another's runtime, and an installation whose on-disk config did
   not validate could not index at all.
+
+### Known limitations
+
+* **Something can start the service while the installer is still copying
+  files.** The installer stops every RAG Tools process and disables both
+  scheduled tasks before replacing anything, but on two installs (rc.4, rc.5)
+  the service was started about two seconds before copying finished. It then
+  runs without the file watcher (`watcher_not_running` on `/health`). What
+  started it is not yet identified. Workaround: restart the service once after
+  upgrading (`rag service stop`, then `rag service start`).
+* **`rag service stop` can take more than 6 seconds and then force-kills the
+  service.** The managed engine keeps running and the next start reattaches to
+  it; no data is lost. Seen on 3.6.0-rc.4 and rc.5.
+* **A full rebuild logs "Re-indexing one project" for every project** when it
+  replays changes captured during the rebuild. The projects are not re-indexed
+  again; the warning is misleading.
+* **A rebuild can leave a superseded collection it could not drop** ("Access
+  is denied" from the engine on Windows). It is reported as an orphan, not a
+  failure; `rag storage reap` lists it and `rag storage reap --apply` drops
+  it once it has been orphaned past the grace period.
 
 ---
 
