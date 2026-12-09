@@ -25,9 +25,9 @@ which of two things to do:
 
 - **One collection per project** (`collection_strategy = "per_project"`): run a
   full rebuild (`rag rebuild`, or Rebuild in the admin panel). A rebuild builds
-  each project into a new collection and swaps it in. **Search does not answer
-  while a rebuild runs** (it holds the service lock for the whole run, as in
-  earlier releases), which can be an hour or more on a large index.
+  each project into a new collection and swaps it in. It can take an hour or
+  more on a large index, and search keeps answering from the current index
+  while it runs (see Fixed).
 - **Shared layout** (the default): a rebuild does **not** help, because it
   re-indexes inside the one existing collection. Switch layout with
   `rag storage strategy per_project`, which re-indexes into new collections and
@@ -82,6 +82,13 @@ which of two things to do:
 
 ### Fixed
 
+- **Search keeps answering during a rebuild.** A rebuild held the service lock
+  from its first file to its last, and every search needs that lock, so search
+  returned nothing until the rebuild finished: 72 minutes on a 29-project
+  index. The lock is now taken per file while a replacement is built, and once
+  for the swap. A project removed or re-pointed while its replacement is being
+  built is no longer adopted; that project is reported as failed and keeps
+  whatever it had.
 - **The encoder used the settings it was given.** It re-read configuration from
   disk when constructed, so a service started with one configuration could
   embed with another's runtime, and an installation whose on-disk config did

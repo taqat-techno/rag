@@ -329,6 +329,13 @@ python scripts/eval_retrieval.py --questions tests/fixtures/eval_questions.json 
   error and returning `0` is what let a dead engine render as a confidently empty
   index beside a state DB reporting 145,906 chunks. Unknown is `None`; see also
   `relayout.POINTS_UNKNOWN`.
+- Do NOT hold `QdrantOwner._lock` across a whole indexing operation. Every
+  search takes it. `rebuild` held it from first file to last and the first real
+  3.6.0 upgrade had no search for 72 minutes, while the upgrade notice told
+  users to do exactly that. `_index_mutex` is what excludes another indexing
+  run; `_lock` is for one write (a window, a file, a swap). The cost of
+  releasing it is that the world can change in between, so re-check before
+  adopting anything built outside it (`_refuse_swap_if_project_moved`).
 - Do NOT discard the return value of `run_full_index`. It takes the index mutex
   non-blocking and returns `{"busy": True}` when skipped; recording that unit as
   `DONE` finalises a migration over an index the project is missing from.

@@ -40,8 +40,9 @@ def test_the_notice_says_what_and_what_to_do():
     text = reindex_notice("hybrid", ["a", "b"], 5)
     assert "2 of 5 collections were built before 3.6.0" in text
     assert "rag rebuild" in text
-    # The cost of the remedy, stated with it: a rebuild blocks search.
-    assert "Search does not answer while a rebuild runs" in text
+    # The cost of the remedy, stated with it. That search keeps answering is
+    # proven in tests/test_rebuild_keeps_search.py, not here.
+    assert "search keeps answering" in text
     # It must not read as a fault: search is not broken.
     assert "Search still works" in text
 
