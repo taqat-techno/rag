@@ -320,10 +320,12 @@ def main():
         # Schedule post-startup tasks after uvicorn is ready
         # (run in a thread that waits for health endpoint)
         def _delayed_post_startup():
-            import time
             import httpx
             for _ in range(30):  # Wait up to 30s for service to be ready
-                time.sleep(1)
+                # Stop polling once the server has exited: a service that
+                # failed or was stopped has no post-startup work left.
+                if _exited.wait(1):
+                    return
                 try:
                     r = httpx.get(f"http://{host}:{port}/health", timeout=2.0)
                     if r.status_code == 200:
@@ -333,7 +335,8 @@ def main():
                     pass
             logger.warning("Post-startup tasks skipped — service did not become ready in time")
 
-        threading.Thread(target=_delayed_post_startup, daemon=True).start()
+        threading.Thread(target=_delayed_post_startup, daemon=True,
+                         name="post-startup").start()
 
         if port:
             # Counts nothing until the port first answers, however long the

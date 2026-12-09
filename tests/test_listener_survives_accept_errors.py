@@ -324,6 +324,12 @@ def test_a_service_that_loses_its_listener_exits_with_a_failure(tmp_path, monkey
 
     t.join(30)
     assert not t.is_alive(), "the deaf service kept running"
+    # Nothing the service started may outlive it: a leftover health poller
+    # once leaked into a later test's patched httpx.get.
+    for th in threading.enumerate():
+        if th.name in ("post-startup", "listener-watchdog"):
+            th.join(5)
+            assert not th.is_alive(), f"{th.name} outlived the service"
     exc = outcome["exit"]
     assert isinstance(exc, listener.ListenerLost), exc
     assert (tmp_path / "logs" / "last_crash.json").exists() or any(
