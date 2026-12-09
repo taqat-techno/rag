@@ -252,8 +252,16 @@ def reindex_notice(mode: str, pending: list, total: int, *,
             f"ranking (meaning plus exact words). Search still works as it did "
             f"before the upgrade. ")
     if per_project:
+        # The second sentence was added after the first real rebuild on an
+        # upgraded install. `rebuild` holds the owner lock for the whole run
+        # and every search takes that lock, so search did not answer at all
+        # for the duration — on a machine whose consumers are bots calling
+        # the HTTP API. Each project being built in a NEW collection says
+        # nothing about the lock; it was read as if it did.
         return what + ("Run a full rebuild to enable it: `rag rebuild`, or "
-                       "Rebuild in the admin panel.")
+                       "Rebuild in the admin panel. Search does not answer "
+                       "while a rebuild runs, which can take an hour or more "
+                       "on a large index, so pick a quiet time.")
     return what + ("A rebuild does not change this for the shared layout. To "
                    "enable it, switch to one collection per project: `rag "
                    "storage strategy per_project`. That re-indexes every "

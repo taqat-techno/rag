@@ -25,7 +25,9 @@ which of two things to do:
 
 - **One collection per project** (`collection_strategy = "per_project"`): run a
   full rebuild (`rag rebuild`, or Rebuild in the admin panel). A rebuild builds
-  each project into a new collection and swaps it in.
+  each project into a new collection and swaps it in. **Search does not answer
+  while a rebuild runs** (it holds the service lock for the whole run, as in
+  earlier releases), which can be an hour or more on a large index.
 - **Shared layout** (the default): a rebuild does **not** help, because it
   re-indexes inside the one existing collection. Switch layout with
   `rag storage strategy per_project`, which re-indexes into new collections and
