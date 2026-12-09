@@ -94,6 +94,14 @@ which of two things to do:
   indexing alike, so a single file of 37,209 chunks stopped search for ten
   minutes. Embedding now happens outside that lock, 64 chunks at a time, and a
   waiting search goes ahead of the next 64.
+- **One dropped connection no longer leaves the service unreachable.** On
+  Windows, a client that gave up while the service was busy could make it stop
+  listening for good: the process kept running, so nothing restarted it, and
+  search stayed down until someone restarted the service by hand (seen 14
+  minutes into a rebuild of 3.6.0-rc.4). The service now uses an event loop
+  that keeps listening after a failed connection, and it checks its own port:
+  if the port refuses connections twice in a row while the process is up, the
+  service exits with a failure so the supervisor restarts it.
 - **The encoder used the settings it was given.** It re-read configuration from
   disk when constructed, so a service started with one configuration could
   embed with another's runtime, and an installation whose on-disk config did

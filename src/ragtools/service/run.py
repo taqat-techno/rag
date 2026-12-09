@@ -8,6 +8,7 @@ Usage:
 import argparse
 import logging
 import os
+import sys
 from pathlib import Path
 
 from ragtools.config import Settings
@@ -276,6 +277,46 @@ def main():
             from ragtools.service.routes import set_bound_address
             set_bound_address(host, port)
 
+        from ragtools.service.app import get_shutdown_event
+        from ragtools.service.listener import (
+            ListenerLost,
+            ListenerWatchdog,
+            loop_setting,
+        )
+
+        # The Server object (what uvicorn.run builds internally) so the
+        # listener watchdog can ask it to exit. loop_setting(): on Windows the
+        # default Proactor loop closes the listening socket for good on one
+        # failed accept — see ragtools.service.listener.
+        server = uvicorn.Server(uvicorn.Config(
+            app, host=host, port=port, log_level="warning", loop=loop_setting(),
+        ))
+        listener_lost = threading.Event()
+        _exited = threading.Event()
+
+        def _on_listener_lost() -> None:
+            logger.error(
+                "Nothing is listening on %s:%d any more, although this process "
+                "is running. Exiting with a failure so the supervisor restarts "
+                "the service.", host, port,
+            )
+            listener_lost.set()
+            server.should_exit = True
+
+            def _force() -> None:
+                # A shutdown that cannot finish (a request that never ends)
+                # must not leave the deaf process in place.
+                if not _exited.wait(60):
+                    logger.error("Graceful exit did not finish in 60 s; exiting now")
+                    _record_fatal_crash(
+                        settings,
+                        ListenerLost(f"no listener on {host}:{port}"),
+                        host, port,
+                    )
+                    os._exit(75)
+
+            threading.Thread(target=_force, daemon=True).start()
+
         # Schedule post-startup tasks after uvicorn is ready
         # (run in a thread that waits for health endpoint)
         def _delayed_post_startup():
@@ -294,7 +335,28 @@ def main():
 
         threading.Thread(target=_delayed_post_startup, daemon=True).start()
 
-        uvicorn.run(app, host=host, port=port, log_level="warning")
+        if port:
+            # Counts nothing until the port first answers, however long the
+            # model takes to load.
+            ListenerWatchdog(
+                host, port,
+                on_lost=_on_listener_lost,
+                stopping=lambda: server.should_exit or get_shutdown_event().is_set(),
+            ).start()
+
+        try:
+            server.run()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            _exited.set()
+        if listener_lost.is_set():
+            # Non-zero, so the supervisor respawns instead of treating this as
+            # a requested stop. Recorded as a crash by the handler below.
+            raise ListenerLost(f"no listener on {host}:{port}")
+        if not server.started:
+            # What uvicorn.run does when startup failed (STARTUP_FAILURE).
+            sys.exit(3)
     except BaseException as exc:
         # Capture ANYTHING that would kill the process — exceptions, system exits,
         # keyboard interrupts — so the log and crash marker survive a hard death.

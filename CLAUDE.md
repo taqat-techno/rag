@@ -341,6 +341,13 @@ python scripts/eval_retrieval.py --questions tests/fixtures/eval_questions.json 
   also takes. The cost of
   releasing it is that the world can change in between, so re-check before
   adopting anything built outside it (`_refuse_swap_if_project_moved`).
+- Do NOT run the service on uvicorn's default Windows loop. The Proactor
+  loop closes the listening socket on ANY accept error, and one client giving
+  up during a slow moment (`WinError 64`) left 3.6.0-rc.4 alive and deaf until
+  restarted by hand — the supervisor only notices an exit. The loop is chosen
+  in `service/listener.loop_setting()`, and `ListenerWatchdog` turns "process
+  up, port refused" into a failing exit. Refused is the only proof: a busy
+  service still completes the TCP handshake, so a timeout is never a miss.
 - Do NOT discard the return value of `run_full_index`. It takes the index mutex
   non-blocking and returns `{"busy": True}` when skipped; recording that unit as
   `DONE` finalises a migration over an index the project is missing from.
